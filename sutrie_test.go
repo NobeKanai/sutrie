@@ -295,6 +295,30 @@ func TestUnmarshalRejectsCorruptedLOUDS(t *testing.T) {
 			name: "negative_size",
 			w:    wrapSuccinctTrie{Nodes: "\x00", BitmapBits: []uint64{0b110}, Size: -1},
 		},
+		{
+			name: "empty_nodes_with_bitmap",
+			w:    wrapSuccinctTrie{Nodes: "", BitmapBits: []uint64{0b10010}, Size: 0},
+		},
+		{
+			name: "empty_nodes_with_single_bit",
+			w:    wrapSuccinctTrie{Nodes: "", BitmapBits: []uint64{0b10}, Size: 0},
+		},
+		{
+			name: "empty_nodes_with_nonzero_size",
+			w:    wrapSuccinctTrie{Nodes: "", BitmapBits: nil, Size: 1},
+		},
+		{
+			name: "empty_nodes_with_leaves",
+			w:    wrapSuccinctTrie{Nodes: "", BitmapBits: nil, LeavesBits: []uint64{1}, Size: 0},
+		},
+		{
+			name: "bitmap_exceeds_node_capacity",
+			w:    wrapSuccinctTrie{Nodes: "\x00a", BitmapBits: []uint64{0b1110, 1}, Size: 1},
+		},
+		{
+			name: "leaves_exceeds_node_capacity",
+			w:    wrapSuccinctTrie{Nodes: "\x00a", BitmapBits: []uint64{0b1110}, LeavesBits: []uint64{0, 1}, Size: 1},
+		},
 	}
 
 	// Ensure a previously valid trie is not corrupted when Unmarshal fails.
@@ -308,6 +332,19 @@ func TestUnmarshalRejectsCorruptedLOUDS(t *testing.T) {
 				t.Fatal("failed Unmarshal mutated receiver")
 			}
 		})
+	}
+
+	// Zero-value SuccinctTrie{} must still round-trip cleanly through Marshal/Unmarshal.
+	var zero, restoredZero SuccinctTrie
+	var zeroBuf bytes.Buffer
+	if err := zero.Marshal(&zeroBuf); err != nil {
+		t.Fatalf("Marshal(zero) failed: %v", err)
+	}
+	if err := restoredZero.Unmarshal(&zeroBuf); err != nil {
+		t.Fatalf("Unmarshal(zero) failed: %v", err)
+	}
+	if restoredZero.Root().Search("a").Exists() || restoredZero.Root().Children() != "" {
+		t.Fatal("restored zero trie behaved unexpectedly")
 	}
 }
 

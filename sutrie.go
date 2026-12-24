@@ -20,6 +20,11 @@ const nodesPaddingBytes = 32
 
 // rootTableMinNodes and rootTableMinDegree gate allocation of the 4 KB root
 // fast-dispatch table so tiny tries pay zero extra memory overhead.
+// maxTrieNodes caps the maximum number of nodes so that 2*maxTrieNodes and the
+// maximum bitmap word count ((2*maxTrieNodes)>>6 + 1) * 64 stay strictly below
+// math.MaxInt32, preventing signed int32 overflow in bitset ranks, mr, and l<<6.
+const maxTrieNodes = math.MaxInt32/2 - 32
+
 const (
 	rootTableMinNodes  = 256
 	rootTableMinDegree = 8
@@ -142,25 +147,28 @@ func BuildSuccinctTrieSorted(dict []string) *SuccinctTrie {
 		bitCur = make([]int32, maxD+2)
 	}
 
-	totalNodes := int32(1) // root at index 0
-	bitOff := int32(1)     // bit 0 is always 0
+	totalNodes := 1 // root at index 0
+	bitOff := 1     // bit 0 is always 0
 	for d := 0; d <= maxD; d++ {
 		if d > 0 {
-			nodeCur[d] = totalNodes
-			totalNodes += cnt[d]
+			nodeCur[d] = int32(totalNodes)
+			totalNodes += int(cnt[d])
+			if totalNodes > maxTrieNodes {
+				panic("sutrie: trie exceeds maximum supported node count")
+			}
 		}
-		bitCur[d] = bitOff
-		var nextCnt int32
+		bitCur[d] = int32(bitOff)
+		var nextCnt int
 		if d+1 <= maxD {
-			nextCnt = cnt[d+1]
+			nextCnt = int(cnt[d+1])
 		}
-		bitOff += cnt[d] + nextCnt
+		bitOff += int(cnt[d]) + nextCnt
 	}
 
 	// Allocate exact final buffers once (with trailing zero padding for SIMD).
-	nodesBuf := make([]byte, int(totalNodes)+nodesPaddingBytes)
-	bmBits := make([]uint64, (int(bitOff)+64)>>6)
-	lvBits := make([]uint64, (int(totalNodes)+63)>>6)
+	nodesBuf := make([]byte, totalNodes+nodesPaddingBytes)
+	bmBits := make([]uint64, (bitOff+64)>>6)
+	lvBits := make([]uint64, (totalNodes+63)>>6)
 	if hasEmpty {
 		lvBits[0] = 1
 	}
@@ -201,7 +209,7 @@ func BuildSuccinctTrieSorted(dict []string) *SuccinctTrie {
 	// Sentinel 1-bit terminating the last node's child list.
 	bmBits[bitOff>>6] |= uint64(1) << (uint(bitOff) & 63)
 
-	ret.nodes = unsafe.String(&nodesBuf[0], int(totalNodes))
+	ret.nodes = unsafe.String(&nodesBuf[0], totalNodes)
 	ret.padded = true
 	ret.bitmap.bits = bmBits
 	ret.leaves.bits = lvBits
@@ -244,6 +252,10 @@ func (t *SuccinctTrie) setNodesPadded(src []byte) {
 
 func (t *SuccinctTrie) initTransient() {
 	t.bitmap.init()
+	t.initRootTable()
+}
+
+func (t *SuccinctTrie) initRootTable() {
 	t.rootTbl = nil
 	if len(t.nodes) < rootTableMinNodes || t.bitmap.mr < 2 {
 		return
@@ -575,15 +587,43 @@ func (v *SuccinctTrie) Unmarshal(reader io.Reader) error {
 		return err
 	}
 
-	if w.Size < 0 || len(w.Nodes) > math.MaxInt32/2 {
+	if w.Size < 0 || len(w.Nodes) > maxTrieNodes {
 		return errors.New("sutrie: invalid serialized trie size")
 	}
 
+	// Trim trailing zero words before checking bitmap bounds so bitset.init()
+	// can never overflow signed int32 in ranks, mr, or l<<6.
+	bmBits := trimTrailingZeroWords(w.BitmapBits)
+	lvBits := trimTrailingZeroWords(w.LeavesBits)
+
 	// Build into a temporary value so v is left unmodified if validation fails.
 	var tmp SuccinctTrie
-	tmp.bitmap.bits = w.BitmapBits
-	tmp.leaves.bits = w.LeavesBits
 	tmp.size = w.Size
+
+	m := len(w.Nodes)
+	if m == 0 {
+		// Only a completely empty zero-value SuccinctTrie{} may have empty Nodes.
+		if len(bmBits) != 0 || len(lvBits) != 0 || w.Size != 0 {
+			return errors.New("sutrie: malformed serialized trie (empty nodes with non-empty data)")
+		}
+		tmp.bitmap.init()
+		*v = tmp
+		return nil
+	}
+
+	// A valid LOUDS bitmap for m nodes has its sentinel 1-bit at <= 2*m, so
+	// trimmed BitmapBits must fit within (2*m)>>6 + 1 words (<= math.MaxInt32>>6).
+	maxBitmapWords := (2*m)>>6 + 1
+	if len(bmBits) > maxBitmapWords {
+		return errors.New("sutrie: malformed serialized bitmap (exceeds node capacity)")
+	}
+	maxLeavesWords := (m-1)>>6 + 1
+	if len(lvBits) > maxLeavesWords {
+		return errors.New("sutrie: malformed serialized leaves (exceeds node capacity)")
+	}
+
+	tmp.bitmap.bits = bmBits
+	tmp.leaves.bits = lvBits
 	tmp.bitmap.init()
 
 	// Enforce the O(1) LOUDS Memory-Safety Certificate (formally proved in
@@ -592,25 +632,33 @@ func (v *SuccinctTrie) Unmarshal(reader io.Reader) error {
 	// select1(M+1) <= 2*M guarantees that EVERY node u in [0, M) has valid
 	// consecutive 1-bits select1(u+1), select1(u+2) within bitmap.bits and
 	// child range 1 <= firstChild(u) <= afterLastChild(u) <= M.
-	if m := int32(len(w.Nodes)); m > 0 {
-		if tmp.bitmap.mr < m+1 {
-			return errors.New("sutrie: malformed serialized bitmap (insufficient set bits)")
-		}
-		if tmp.bitmap.selects(1) < 1 {
-			return errors.New("sutrie: malformed serialized bitmap (invalid root bit)")
-		}
-		if pLast := tmp.bitmap.selects(m + 1); pLast < 0 || pLast > 2*m {
-			return errors.New("sutrie: malformed serialized bitmap (child range out of bounds)")
-		}
-		buf := make([]byte, len(w.Nodes)+nodesPaddingBytes)
-		copy(buf, w.Nodes)
-		tmp.nodes = unsafe.String(&buf[0], len(w.Nodes))
-		tmp.padded = true
+	m32 := int32(m)
+	if tmp.bitmap.mr < m32+1 {
+		return errors.New("sutrie: malformed serialized bitmap (insufficient set bits)")
+	}
+	if tmp.bitmap.selects(1) < 1 {
+		return errors.New("sutrie: malformed serialized bitmap (invalid root bit)")
+	}
+	if pLast := tmp.bitmap.selects(m32 + 1); pLast < 0 || pLast > 2*m32 {
+		return errors.New("sutrie: malformed serialized bitmap (child range out of bounds)")
 	}
 
-	tmp.initTransient()
+	buf := make([]byte, m+nodesPaddingBytes)
+	copy(buf, w.Nodes)
+	tmp.nodes = unsafe.String(&buf[0], m)
+	tmp.padded = true
+
+	tmp.initRootTable()
 	*v = tmp
 	return nil
+}
+
+func trimTrailingZeroWords(words []uint64) []uint64 {
+	i := len(words)
+	for i > 0 && words[i-1] == 0 {
+		i--
+	}
+	return words[:i]
 }
 
 type bitset struct {
@@ -688,14 +736,14 @@ func (b *bitset) selects(nth int32) int32 {
 }
 
 func (b *bitset) selectPair(nth int32) (int32, int32) {
-	if b.mr < nth+1 || nth <= 0 {
+	if nth <= 0 || nth >= b.mr {
 		return b.selects(nth), -1
 	}
 	return selectPairArch(b, nth)
 }
 
 func (b *bitset) selectPairScalar(nth int32) (int32, int32) {
-	if b.mr < nth+1 || nth <= 0 {
+	if nth <= 0 || nth >= b.mr {
 		return b.selects(nth), -1
 	}
 

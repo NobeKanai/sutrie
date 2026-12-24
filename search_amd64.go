@@ -34,7 +34,9 @@ func init() {
 
 	// Vendor string: EBX + EDX + ECX.
 	// "AuthenticAMD": ebx=0x68747541, edx=0x69746e65, ecx=0x444d4163
+	// "HygonGenuine": ebx=0x6f677948, edx=0x6e65476e, ecx=0x656e6975 (Zen 1 derivative)
 	isAMD := ebx0 == 0x68747541 && edx0 == 0x69746e65 && ecx0 == 0x444d4163
+	isHygon := ebx0 == 0x6f677948 && edx0 == 0x6e65476e && ecx0 == 0x656e6975
 
 	eax1, _, ecx1, _ := cpuid(1, 0)
 	hasOSXSAVE := ecx1&(1<<27) != 0
@@ -54,12 +56,12 @@ func init() {
 
 	x86HasAVX2 = osAVX && hasAVX2 && hasBMI1
 
-	// On AMD Excavator / Zen 1 / Zen+ / Zen 2 (Family < 0x19), PDEP is
-	// microcoded (~18 cycles) and slower than branchless Broadword select64.
+	// On AMD Excavator / Zen 1 / Zen+ / Zen 2 and Hygon Dhyana (Family < 0x19),
+	// PDEP is microcoded (~18 cycles) and slower than branchless Broadword select64.
 	// Starting at Zen 3 (Family 0x19+), PDEP executes in hardware (~3 cycles),
 	// matching Intel Haswell+.
 	fastPDEP := hasBMI1 && hasBMI2
-	if fastPDEP && isAMD {
+	if fastPDEP && (isAMD || isHygon) {
 		baseFamily := (eax1 >> 8) & 0xf
 		extFamily := (eax1 >> 20) & 0xff
 		family := baseFamily

@@ -578,7 +578,6 @@ def exec_insn(st: SymState, ins: AsmInsn) -> None:
         write_dst(st, a[1], v, 32, loc)
         set_cmp_flags(st, lhs, rhs)
         st.zf = v == 0
-        st.sf_le_signed = v <= 0
     elif op == "SUBQ":
         lhs = eval_src(st, a[1], 64, loc)
         rhs = eval_src(st, a[0], 64, loc)
@@ -796,6 +795,7 @@ def run_symbolic_paths(
     stop_pcs: Optional[Set[int]] = None,
     max_steps: int = 500,
     pure_bv: bool = False,
+    covered: Optional[Set[int]] = None,
 ) -> List[Tuple[int, SymState]]:
     stop_pcs = stop_pcs or set()
     init_state.sync_ptr_tags()
@@ -811,6 +811,8 @@ def run_symbolic_paths(
                 break
             assert steps < max_steps, f"{fn.name}: symbolic execution exceeded {max_steps} steps at pc={pc}"
             ins = fn.insns[pc]
+            if covered is not None:
+                covered.add(pc)
             if ins.op == "RET":
                 finished.append((pc, st))
                 break
@@ -896,10 +898,13 @@ def _load_funcs(repo_root: str) -> Tuple[Dict[str, GoFuncDecl], Dict[str, AsmFun
     return parse_go_decls(go_path), parse_plan9_asm(asm_path)
 
 
-def task_static_and_precomp(repo_root: str) -> str:
+# Type alias for worker return: (summary_message, {func_name: set_of_executed_pcs})
+TaskResult = Tuple[str, Dict[str, Set[int]]]
+
+
+def task_static_and_precomp(repo_root: str) -> TaskResult:
     decls, funcs = _load_funcs(repo_root)
     verify_static_properties(decls, funcs)
-    # Exhaustively verify precomp model over all 256 bytes x 8 ranks
     for b in range(256):
         rank = 0
         for bit in range(8):
@@ -907,7 +912,7 @@ def task_static_and_precomp(repo_root: str) -> str:
                 val = z3.simplify(z3_select1_byte(z3.BitVecVal(b, 8), z3.BitVecVal(rank, 3)))
                 assert val.as_long() == bit
                 rank += 1
-    return "Proof 1-4: ABI0 layout, BP preservation, ISA tier purity, CFG VZEROUPPER, 2048-entry precomp"
+    return ("Proof 1-4: ABI0 layout, BP preservation, ISA tier purity, CFG VZEROUPPER, 2048-entry precomp", {})
 
 
 def _find_insn_pc(fn: AsmFunc, start_pc: int, op: str) -> int:
@@ -917,36 +922,158 @@ def _find_insn_pc(fn: AsmFunc, start_pc: int, op: str) -> int:
     raise ValueError(f"{fn.name}: opcode {op} not found after pc={start_pc}")
 
 
+def _assert_regs_preserved(s: z3.Solver, end_st: SymState, saved: Dict[str, z3.BitVecRef], ctx: str) -> None:
+    for r, orig_v in saved.items():
+        prove_unsat(s, f"{ctx}: live register {r} preserved across cut", end_st.regs[r] != orig_v)
+
+
+def _fresh_fused_live_regs(prefix: str) -> Dict[str, z3.BitVecRef]:
+    """Symbolic sentinel values for live registers carried across fused loop cuts."""
+    return {
+        "R8": z3.BitVec(f"{prefix}_live_R8", 64),
+        "R9": z3.BitVec(f"{prefix}_live_R9", 64),
+        "R10": z3.BitVec(f"{prefix}_live_R10", 64),
+        "R11": z3.BitVec(f"{prefix}_live_R11", 64),
+        "R14": z3.BitVec(f"{prefix}_live_R14", 64),
+        "R15": z3.BitVec(f"{prefix}_live_R15", 64),
+        "BX": z3.BitVec(f"{prefix}_live_BX", 64),
+    }
+
+
+def task_prove_fused_prologues(repo_root: str) -> TaskResult:
+    """
+    Prove all 6 fused function prologues (pc=0 -> *_char_loop and sLen == 0 -> RET):
+      - Every ABI0 argument loads into the exact expected GPR
+      - Search functions initialize BX = -1 and return (-1, fc, ac) when sLen == 0
+      - SearchPrefix functions initialize ret = 0, compute R15 = sPtr + sLen, and return 0 when sLen == 0
+    """
+    _, funcs = _load_funcs(repo_root)
+    cov_all: Dict[str, Set[int]] = {}
+
+    search_prologues = [
+        ("searchFusedHybridAVX2BMI2Asm", "sfh_char_loop"),
+        ("searchFusedSSE2BMI2Asm", "sfs_char_loop"),
+        ("searchFusedNoBMI2Asm", "nb_char_loop"),
+    ]
+    for fname, loop_lbl in search_prologues:
+        fn = funcs[fname]
+        cov: Set[int] = set()
+        nodes_p = z3.BitVec(f"{fname}_p_nodes", 64)
+        bits_p = z3.BitVec(f"{fname}_p_bits", 64)
+        ranks_p = z3.BitVec(f"{fname}_p_ranks", 64)
+        sl_p = z3.BitVec(f"{fname}_p_sl", 64)
+        fc = z3.BitVec(f"{fname}_p_fc", 32)
+        ac = z3.BitVec(f"{fname}_p_ac", 32)
+        s_p = z3.BitVec(f"{fname}_p_s", 64)
+        s_len = z3.BitVec(f"{fname}_p_slen", 64)
+
+        st = SymState(
+            regs=fresh_regs(), xmm={}, ymm={},
+            fp={
+                "nodes": nodes_p, "bits": bits_p, "ranks": ranks_p, "sl": sl_p,
+                "firstChild": fc, "afterLastChild": ac, "sPtr": s_p, "sLen": s_len,
+            },
+            mems={}, base_addrs={},
+        )
+        assump = [s_len >= 0, s_len < (1 << 30)]
+        loop_pc = fn.labels[loop_lbl]
+        paths = run_symbolic_paths(fn, st, assump, start_pc=0, stop_pcs={loop_pc}, pure_bv=True, covered=cov)
+        assert len(paths) == 2, f"{fname} prologue: expected 2 paths (sLen==0, sLen>0), got {len(paths)}"
+        for end_pc, end_st in paths:
+            s = make_solver(pure_bv=True)
+            s.add(*assump, *end_st.path_cond)
+            if end_pc == loop_pc:
+                prove_unsat(s, f"{fname} prologue: enters loop iff sLen != 0", s_len == 0)
+                prove_unsat(s, f"{fname} prologue: R8 == nodes", end_st.regs["R8"] != nodes_p)
+                prove_unsat(s, f"{fname} prologue: R9 == bits", end_st.regs["R9"] != bits_p)
+                prove_unsat(s, f"{fname} prologue: R10 == ranks", end_st.regs["R10"] != ranks_p)
+                prove_unsat(s, f"{fname} prologue: R11 == sl", end_st.regs["R11"] != sl_p)
+                prove_unsat(s, f"{fname} prologue: R12 == fc", end_st.regs["R12"] != z3.ZeroExt(32, fc))
+                prove_unsat(s, f"{fname} prologue: R13 == ac", end_st.regs["R13"] != z3.ZeroExt(32, ac))
+                prove_unsat(s, f"{fname} prologue: R14 == sPtr", end_st.regs["R14"] != s_p)
+                prove_unsat(s, f"{fname} prologue: R15 == sLen", end_st.regs["R15"] != s_len)
+                prove_unsat(s, f"{fname} prologue: BX == -1", z3.Extract(31, 0, end_st.regs["BX"]) != z3.BitVecVal(-1 & 0xFFFFFFFF, 32))
+            else:
+                prove_unsat(s, f"{fname} prologue: early RET iff sLen == 0", s_len != 0)
+                prove_unsat(s, f"{fname} prologue: outNode == -1", end_st.fp["outNode"] != z3.BitVecVal(-1 & 0xFFFFFFFF, 32))
+                prove_unsat(s, f"{fname} prologue: outFirst == fc", end_st.fp["outFirst"] != fc)
+                prove_unsat(s, f"{fname} prologue: outAfter == ac", end_st.fp["outAfter"] != ac)
+        cov_all[fname] = cov
+
+    prefix_prologues = [
+        ("searchPrefixFusedHybridAVX2BMI2Asm", "sph_char_loop"),
+        ("searchPrefixFusedSSE2BMI2Asm", "sps_char_loop"),
+        ("searchPrefixFusedNoBMI2Asm", "spnb_char_loop"),
+    ]
+    for fname, loop_lbl in prefix_prologues:
+        fn = funcs[fname]
+        cov = set()
+        nodes_p = z3.BitVec(f"{fname}_p_nodes", 64)
+        bits_p = z3.BitVec(f"{fname}_p_bits", 64)
+        ranks_p = z3.BitVec(f"{fname}_p_ranks", 64)
+        sl_p = z3.BitVec(f"{fname}_p_sl", 64)
+        fc = z3.BitVec(f"{fname}_p_fc", 32)
+        ac = z3.BitVec(f"{fname}_p_ac", 32)
+        s_p = z3.BitVec(f"{fname}_p_s", 64)
+        s_len = z3.BitVec(f"{fname}_p_slen", 64)
+
+        st = SymState(
+            regs=fresh_regs(), xmm={}, ymm={},
+            fp={
+                "nodes": nodes_p, "bits": bits_p, "ranks": ranks_p, "sl": sl_p,
+                "firstChild": fc, "afterLastChild": ac, "sPtr": s_p, "sLen": s_len,
+            },
+            mems={}, base_addrs={},
+        )
+        assump = [s_len >= 0, s_len < (1 << 30)]
+        loop_pc = fn.labels[loop_lbl]
+        paths = run_symbolic_paths(fn, st, assump, start_pc=0, stop_pcs={loop_pc}, pure_bv=True, covered=cov)
+        assert len(paths) == 2
+        for end_pc, end_st in paths:
+            s = make_solver(pure_bv=True)
+            s.add(*assump, *end_st.path_cond)
+            prove_unsat(s, f"{fname} prologue: ret initialized to 0", end_st.fp["ret"] != 0)
+            if end_pc == loop_pc:
+                prove_unsat(s, f"{fname} prologue: enters loop iff sLen != 0", s_len == 0)
+                prove_unsat(s, f"{fname} prologue: R8 == nodes", end_st.regs["R8"] != nodes_p)
+                prove_unsat(s, f"{fname} prologue: R9 == bits", end_st.regs["R9"] != bits_p)
+                prove_unsat(s, f"{fname} prologue: R10 == ranks", end_st.regs["R10"] != ranks_p)
+                prove_unsat(s, f"{fname} prologue: R11 == sl", end_st.regs["R11"] != sl_p)
+                prove_unsat(s, f"{fname} prologue: R12 == fc", end_st.regs["R12"] != z3.ZeroExt(32, fc))
+                prove_unsat(s, f"{fname} prologue: R13 == ac", end_st.regs["R13"] != z3.ZeroExt(32, ac))
+                prove_unsat(s, f"{fname} prologue: R14 == sPtr", end_st.regs["R14"] != s_p)
+                prove_unsat(s, f"{fname} prologue: R15 == sPtr + sLen", end_st.regs["R15"] != s_p + s_len)
+            else:
+                prove_unsat(s, f"{fname} prologue: early RET iff sLen == 0", s_len != 0)
+        cov_all[fname] = cov
+
+    return ("Fused prologues (all 6 funcs: ABI0 register binding & sLen==0 exit)", cov_all)
+
+
 def z3_popcnt8(b: z3.BitVecRef) -> z3.BitVecRef:
     return z3.Sum([z3.ZeroExt(7, z3.Extract(i, i, b)) for i in range(8)])
 
 
-def task_prove_bmi2_word_select_and_nextbit(args: Tuple[str, str, str, str, str, str, str, str, str, str, int, int]) -> str:
+def task_prove_bmi2_word_select_and_nextbit(args: Tuple[str, str, str, str, str, str, str, str, str, str, int, int]) -> TaskResult:
     """
     Compositional proof for a BMI2 function on bit slice [b_start, b_end):
-      - Lemma A (when b_start == 0): Symbolically execute found_lbl -> cut_pc on
-        completely symbolic 64-bit word and symbolic rem ∈ [0..63], proving the
-        exact parsed assembly computes:
-            bit1 = TZCNT64(PDEP64(1 << (nth - ranks[SI] - 1), bits[SI]))
-            p1   = (SI << 6) + bit1
-        Combined with the Lean 4 theorem `tzcnt64_pdep64_eq_select1` in
-        verification/SutrieProofs.lean, this proves bit1 == select1(word, rem)
-        for all 2^64 words and all 64 ranks without exponential SAT blowup.
-      - Lemma B (for all b1 in [b_start, b_end)): Exact QF_BV bit-vector proof
-        over ALL 2^64 words that the parsed SHRQ $1; SHRQ CL; TESTQ; JZ next_word;
-        TZCNTQ; LEAL instructions compute exact p2 = next set bit after b1
-        (including the b1 == 63 boundary!).
+      - Lemma A (b_start == 0): PDEPQ + TZCNTQ operand wiring + live-register preservation.
+      - Lemma B (all b1 in [b_start, b_end)): Exact QF_BV next-bit proof over ALL 2^64 words,
+        including fp["p2"] verification for selectPairBMI2Asm, live-register preservation,
+        and a 2-word zero-skip loopback proof when b1 == 63!
     """
     (repo_root, fname, found_lbl, next_lbl, bits_r, ranks_r, nth_r, p1_r, p2_r, bit1_r, b_start, b_end) = args
     _, funcs = _load_funcs(repo_root)
     fn = funcs[fname]
+    cov: Set[int] = set()
+    is_fused = fname != "selectPairBMI2Asm"
 
     found_pc = fn.labels[found_lbl]
     next_pc = fn.labels[next_lbl]
     cut_pc = _find_insn_pc(fn, found_pc, "SHRQ")
     stop_after_next = {l_pc for l_name, l_pc in fn.labels.items() if l_name.endswith("have_pair")}
 
-    # --- Lemma A: Universal operand & wiring proof for PDEPQ + TZCNTQ (all words & all rem in 0..63) ---
+    # --- Lemma A: Universal operand & wiring proof for PDEPQ + TZCNTQ (all words & rem in 0..63) ---
     if b_start == 0:
         word = z3.BitVec(f"{fname}_w_all", 64)
         rem = z3.BitVec(f"{fname}_rem_all", 8)
@@ -963,13 +1090,22 @@ def task_prove_bmi2_word_select_and_nextbit(args: Tuple[str, str, str, str, str,
             base_addrs={1: "bits", 2: "ranks"},
             abstract_pdep=True,
         )
+        saved_live: Dict[str, z3.BitVecRef] = {}
+        if is_fused:
+            live = _fresh_fused_live_regs(f"{fname}_la")
+            for r in ("R8", "R11", "R14", "R15", "BX"):
+                st.regs[r] = live[r]
+                saved_live[r] = live[r]
         st.regs[bits_r] = make_base_ptr(1)
         st.regs[ranks_r] = make_base_ptr(2)
         st.regs["SI"] = idx64
         st.regs[nth_r] = z3.ZeroExt(32, nth)
+        if is_fused:
+            saved_live[bits_r] = st.regs[bits_r]
+            saved_live[ranks_r] = st.regs[ranks_r]
 
-        assumptions = [z3.ULT(word_idx, 1 << 24), z3.ULT(rem, 64)]
-        paths = run_symbolic_paths(fn, st, assumptions, start_pc=found_pc, stop_pcs={cut_pc}, pure_bv=False)
+        assumptions = [z3.ULT(word_idx, 1 << 25), z3.ULT(rem, 64)]
+        paths = run_symbolic_paths(fn, st, assumptions, start_pc=found_pc, stop_pcs={cut_pc}, pure_bv=False, covered=cov)
         assert len(paths) == 1
         _, end_st = paths[0]
         check_obligations(end_st, assumptions, f"{fname}@LemmaA", pure_bv=False)
@@ -979,12 +1115,13 @@ def task_prove_bmi2_word_select_and_nextbit(args: Tuple[str, str, str, str, str,
         expected_bit1 = TZCNT64_UF(PDEP64_UF(z3.BitVecVal(1, 64) << z3.ZeroExt(56, rem), word))
         prove_unsat(s, f"{fname}: bit1 == TZCNT64(PDEP64(1<<rem, word))",
                     end_st.regs[bit1_r] != expected_bit1)
-        # Note: p1 is computed with 32-bit ADDL (SI<<6) + bit1, zero-extended to 64 bits
         expected_p1 = z3.ZeroExt(32, (word_idx << 6) + z3.Extract(31, 0, expected_bit1))
         prove_unsat(s, f"{fname}: p1 == (l<<6)+bit1", end_st.regs[p1_r] != expected_p1)
         if fname == "selectPairBMI2Asm":
             prove_unsat(s, f"{fname}: p1 FP return slot exact",
                         end_st.fp["p1"] != z3.Extract(31, 0, expected_p1))
+        if is_fused:
+            _assert_regs_preserved(s, end_st, saved_live, f"{fname}@LemmaA")
 
     # --- Lemma B: Exact QF_BV next-bit proof for all b1 in [b_start, b_end) and ALL 2^64 words ---
     word_reg = "R11" if fname == "selectPairBMI2Asm" else "AX"
@@ -1000,7 +1137,15 @@ def task_prove_bmi2_word_select_and_nextbit(args: Tuple[str, str, str, str, str,
             mems={"bits": (bits_mem, 8, idx64 + 2)},
             base_addrs={1: "bits"},
         )
+        saved_live = {}
+        if is_fused:
+            live = _fresh_fused_live_regs(f"{fname}_lb_{b1}")
+            for r in ("R8", "R10", "R11", "R14", "R15", "BX"):
+                st.regs[r] = live[r]
+                saved_live[r] = live[r]
         st.regs[bits_r] = make_base_ptr(1)
+        if is_fused:
+            saved_live[bits_r] = st.regs[bits_r]
         st.regs["SI"] = idx64
         st.regs[word_reg] = word
         if fname == "selectPairBMI2Asm":
@@ -1009,7 +1154,7 @@ def task_prove_bmi2_word_select_and_nextbit(args: Tuple[str, str, str, str, str,
         p1_val = z3.ZeroExt(32, word_idx << 6) + z3.BitVecVal(b1, 64)
         st.regs[p1_r] = p1_val
 
-        assumptions = [z3.ULT(word_idx, 1 << 24), z3.Extract(b1, b1, word) == 1, word_next != 0]
+        assumptions = [z3.ULT(word_idx, (1 << 25) - 2), z3.Extract(b1, b1, word) == 1, word_next != 0]
         if b1 == 63:
             has_higher = z3.BoolVal(False)
             next_bit_in_word = z3.BitVecVal(64, 64)
@@ -1020,7 +1165,7 @@ def task_prove_bmi2_word_select_and_nextbit(args: Tuple[str, str, str, str, str,
                 next_bit_in_word = z3.If(z3.Extract(j, j, word) == 1, z3.BitVecVal(j, 64), next_bit_in_word)
 
         stop_pcs = {next_pc} | stop_after_next
-        paths = run_symbolic_paths(fn, st, assumptions, start_pc=cut_pc, stop_pcs=stop_pcs, pure_bv=True)
+        paths = run_symbolic_paths(fn, st, assumptions, start_pc=cut_pc, stop_pcs=stop_pcs, pure_bv=True, covered=cov)
         expected_paths = 1 if b1 == 63 else 2
         assert len(paths) == expected_paths, f"{fname} b1={b1}: got {len(paths)} paths"
 
@@ -1030,7 +1175,7 @@ def task_prove_bmi2_word_select_and_nextbit(args: Tuple[str, str, str, str, str,
             s.add(*assumptions, *end_st.path_cond)
             if end_pc == next_pc:
                 prove_unsat(s, f"{fname}(b1={b1}): jumps to next_word iff no higher bit", has_higher)
-                paths2 = run_symbolic_paths(fn, end_st, assumptions, start_pc=end_pc, stop_pcs=stop_after_next, pure_bv=True)
+                paths2 = run_symbolic_paths(fn, end_st, assumptions, start_pc=end_pc, stop_pcs=stop_after_next, pure_bv=True, covered=cov)
                 assert len(paths2) == 1
                 _, st2 = paths2[0]
                 check_obligations(st2, assumptions, f"{fname}(b1={b1})@next_word", pure_bv=True)
@@ -1038,39 +1183,69 @@ def task_prove_bmi2_word_select_and_nextbit(args: Tuple[str, str, str, str, str,
                 s2.add(*assumptions, *st2.path_cond)
                 exp_p2 = z3.ZeroExt(32, (word_idx + 1) << 6) + z3_tzcnt(word_next, 64)
                 prove_unsat(s2, f"{fname}(b1={b1}): next_word p2 exact", st2.regs[p2_r] != exp_p2)
+                if fname == "selectPairBMI2Asm":
+                    prove_unsat(s2, f"{fname}(b1={b1}): next_word fp[p2] exact",
+                                st2.fp["p2"] != z3.Extract(31, 0, exp_p2))
+                if is_fused:
+                    _assert_regs_preserved(s2, st2, saved_live, f"{fname}(b1={b1})@next_word")
             else:
                 prove_unsat(s, f"{fname}(b1={b1}): stays in same word iff higher bit set", z3.Not(has_higher))
                 exp_p2 = z3.ZeroExt(32, word_idx << 6) + next_bit_in_word
                 prove_unsat(s, f"{fname}(b1={b1}): same-word p2 exact", end_st.regs[p2_r] != exp_p2)
+                if fname == "selectPairBMI2Asm":
+                    prove_unsat(s, f"{fname}(b1={b1}): same-word fp[p2] exact",
+                                end_st.fp["p2"] != z3.Extract(31, 0, exp_p2))
+                if is_fused:
+                    _assert_regs_preserved(s, end_st, saved_live, f"{fname}(b1={b1})@same_word")
 
-    return f"BMI2 PDEP+TZCNT wiring & next-bit: {fname} bits [{b_start}..{b_end-1}] (∀2^64 words)"
+        # Multi-word zero-skip loopback proof (b1 == 63: bits[l+1] == 0, bits[l+2] != 0)
+        if b1 == 63:
+            word_z2 = z3.BitVec(f"{fname}_wn2", 64)
+            bits_mem2 = make_bv_mem_lookup([(idx64, word), (idx64 + 1, z3.BitVecVal(0, 64)), (idx64 + 2, word_z2)], 8, 64)
+            st_z = SymState(
+                regs=fresh_regs(), xmm={}, ymm={}, fp={},
+                mems={"bits": (bits_mem2, 8, idx64 + 3)},
+                base_addrs={1: "bits"},
+            )
+            st_z.regs[bits_r] = make_base_ptr(1)
+            st_z.regs["SI"] = idx64
+            st_z.regs[p1_r] = p1_val
+            assump_z = [z3.ULT(word_idx, (1 << 25) - 3), word_z2 != 0]
+            paths_z = run_symbolic_paths(fn, st_z, assump_z, start_pc=next_pc, stop_pcs=stop_after_next, pure_bv=True, covered=cov)
+            assert len(paths_z) == 1
+            _, st_z2 = paths_z[0]
+            check_obligations(st_z2, assump_z, f"{fname}@next_word_2skip", pure_bv=True)
+            sz = make_solver(pure_bv=True)
+            sz.add(*assump_z, *st_z2.path_cond)
+            exp_p2_2 = z3.ZeroExt(32, (word_idx + 2) << 6) + z3_tzcnt(word_z2, 64)
+            prove_unsat(sz, f"{fname}: 2-word zero-skip p2 exact", st_z2.regs[p2_r] != exp_p2_2)
+            if fname == "selectPairBMI2Asm":
+                prove_unsat(sz, f"{fname}: 2-word zero-skip fp[p2] exact",
+                            st_z2.fp["p2"] != z3.Extract(31, 0, exp_p2_2))
+
+    return (f"BMI2 PDEP+TZCNT wiring & next-bit: {fname} bits [{b_start}..{b_end-1}] (∀2^64 words)", {fname: cov})
 
 
-def task_prove_broadword_select_and_nextbit(args: Tuple[str, str, str, str, str, int, int]) -> str:
+def task_prove_broadword_select_and_nextbit(args: Tuple[str, str, str, str, str, int, int]) -> TaskResult:
     """
-    4-Stage Compositional QF_BV proof for Tier-C No-BMI2 Broadword select64 + BSFQ next-bit:
-      - Stage 1 (b_start == 0): SWAR per-byte popcount (found_lbl -> IMULQ R13, AX) == popcnt8(byte_j(word)) ∀j∈0..7, ∀2^64 words.
-      - Stage 2 (b_start == 0): Byte prefix-sum IMULQ $0x0101... == sum_{i<=j} p_i ∀p_j∈[0..8].
-      - Stage 3 (b_start == 0): Branchless byte selection + shift + precomp lookup (IMULQ+1 -> cut_pc)
-        for ALL monotone prefix sums 0<=S_0<=...<=S_7<=64 and ALL k_rem∈[0, S_7) simultaneously!
-      - Stage 4 (for all b1 in [b_start, b_end)): Exact QF_BV BSFQ same-word/next-word p2 proof
-        for ALL 2^64 words (including BSFQ != 0 obligation!).
+    4-Stage Compositional QF_BV proof for Tier-C No-BMI2 Broadword select64 + BSFQ next-bit
+    with live-register preservation and 2-word zero-skip loopback proof.
     """
     repo_root, fname, found_lbl, next_lbl, have_lbl, b_start, b_end = args
     _, funcs = _load_funcs(repo_root)
     fn = funcs[fname]
+    cov: Set[int] = set()
 
     found_pc = fn.labels[found_lbl]
     next_pc = fn.labels[next_lbl]
     have_pc = fn.labels[have_lbl]
 
-    # Locate the exact stage boundaries in the parsed assembly
     imul1_pc = _find_insn_pc(fn, found_pc, "IMULQ")
     cut_pc = -1
     for pc in range(imul1_pc + 1, next_pc):
         ins = fn.insns[pc]
         if ins.op == "SHRQ" and ins.args == ["$1", "R12"]:
-            cut_pc = pc - 1  # MOVL AX, CX
+            cut_pc = pc - 1
             break
     assert cut_pc > imul1_pc, f"{fname}: could not locate Broadword next-bit cut point"
 
@@ -1090,13 +1265,19 @@ def task_prove_broadword_select_and_nextbit(args: Tuple[str, str, str, str, str,
             mems={"bits": (bits_mem, 8, idx64 + 2), "ranks": (ranks_mem, 4, idx64 + 2)},
             base_addrs={1: "bits", 2: "ranks"},
         )
+        live1 = _fresh_fused_live_regs(f"{fname}_s1")
+        saved1 = {r: live1[r] for r in ("R8", "R11", "R14", "R15", "BX")}
+        for r, v in saved1.items():
+            st1.regs[r] = v
         st1.regs["R9"] = make_base_ptr(1)
         st1.regs["R10"] = make_base_ptr(2)
+        saved1["R9"] = st1.regs["R9"]
+        saved1["R10"] = st1.regs["R10"]
         st1.regs["SI"] = idx64
         st1.regs["DX"] = z3.ZeroExt(32, nth)
-        assump1 = [z3.ULT(word_idx, 1 << 24), z3.ULT(rem, 64)]
+        assump1 = [z3.ULT(word_idx, 1 << 25), z3.ULT(rem, 64)]
 
-        paths1 = run_symbolic_paths(fn, st1, assump1, start_pc=found_pc, stop_pcs={imul1_pc}, pure_bv=True)
+        paths1 = run_symbolic_paths(fn, st1, assump1, start_pc=found_pc, stop_pcs={imul1_pc}, pure_bv=True, covered=cov)
         assert len(paths1) == 1
         _, end1 = paths1[0]
         check_obligations(end1, assump1, f"{fname}@Stage1", pure_bv=True)
@@ -1105,18 +1286,19 @@ def task_prove_broadword_select_and_nextbit(args: Tuple[str, str, str, str, str,
         for j in range(8):
             lane_ax = z3.Extract(8 * j + 7, 8 * j, end1.regs["AX"])
             lane_w = z3.Extract(8 * j + 7, 8 * j, word)
-            prove_unsat(s1, f"{fname}@Stage1: byte {j} == popcnt8(word_byte_{j})",
-                        lane_ax != z3_popcnt8(lane_w))
+            prove_unsat(s1, f"{fname}@Stage1: byte {j} == popcnt8(word_byte_{j})", lane_ax != z3_popcnt8(lane_w))
         prove_unsat(s1, f"{fname}@Stage1: R12 == word", end1.regs["R12"] != word)
         prove_unsat(s1, f"{fname}@Stage1: CX == rem", end1.regs["CX"] != z3.ZeroExt(56, rem))
         prove_unsat(s1, f"{fname}@Stage1: R13 == 0x0101010101010101",
                     end1.regs["R13"] != z3.BitVecVal(0x0101010101010101, 64))
+        _assert_regs_preserved(s1, end1, saved1, f"{fname}@Stage1")
 
         # --- Stage 2: Prefix-sum IMULQ $0x0101... (imul1_pc -> imul1_pc + 1) ∀ p_j ∈ [0..8] ---
         p = [z3.BitVec(f"{fname}_p_{j}", 8) for j in range(8)]
         st2 = SymState(regs=fresh_regs(), xmm={}, ymm={}, fp={}, mems={}, base_addrs={})
         st2.regs["AX"] = z3.Concat(*reversed(p))
         st2.regs["R13"] = z3.BitVecVal(0x0101010101010101, 64)
+        cov.add(imul1_pc)
         exec_insn(st2, fn.insns[imul1_pc])
         s2 = make_solver(pure_bv=True)
         for j in range(8):
@@ -1128,7 +1310,6 @@ def task_prove_broadword_select_and_nextbit(args: Tuple[str, str, str, str, str,
             prove_unsat(s2, f"{fname}@Stage2: prefix_sum byte {j} == sum(p[0..{j}])", lane_s != running)
 
         # --- Stage 3: Branchless byte selection + shift + precomp (imul1_pc + 1 -> cut_pc) ---
-        # Universally over ALL byte popcounts p_j ∈ [0..8], ALL words, ALL k_rem ∈ [0, sum(p))!
         p3 = [z3.BitVec(f"{fname}_p3_{j}", 8) for j in range(8)]
         S = []
         acc = z3.BitVecVal(0, 8)
@@ -1145,22 +1326,25 @@ def task_prove_broadword_select_and_nextbit(args: Tuple[str, str, str, str, str,
             mems={"precomp": (None, 1, z3.BitVecVal(2048, 64))},
             base_addrs={3: "precomp"},
         )
+        live3 = _fresh_fused_live_regs(f"{fname}_s3")
+        saved3 = {r: live3[r] for r in ("R8", "R9", "R10", "R11", "R14", "R15", "BX")}
+        for r, v in saved3.items():
+            st3.regs[r] = v
         st3.regs["AX"] = z3.Concat(*reversed(S))
         st3.regs["CX"] = z3.ZeroExt(56, k_rem)
         st3.regs["R12"] = word3
         st3.regs["R13"] = z3.BitVecVal(0x0101010101010101, 64)
         st3.regs["SI"] = z3.ZeroExt(32, word_idx3)
 
-        assump3 = [z3.ULT(word_idx3, 1 << 24), z3.ULT(k_rem, S[7])]
+        assump3 = [z3.ULT(word_idx3, 1 << 25), z3.ULT(k_rem, S[7])]
         for j in range(8):
             assump3.append(z3.ULE(p3[j], 8))
 
-        paths3 = run_symbolic_paths(fn, st3, assump3, start_pc=imul1_pc + 1, stop_pcs={cut_pc}, pure_bv=True)
+        paths3 = run_symbolic_paths(fn, st3, assump3, start_pc=imul1_pc + 1, stop_pcs={cut_pc}, pure_bv=True, covered=cov)
         assert len(paths3) == 1
         _, end3 = paths3[0]
         check_obligations(end3, assump3, f"{fname}@Stage3", pure_bv=True)
 
-        # Build exact specification for Stage 3: unique byte j with S[j-1] <= k_rem < S[j]
         exp_bit1 = z3.BitVecVal(0, 64)
         for j in range(7, -1, -1):
             prev_s = z3.BitVecVal(0, 8) if j == 0 else S[j - 1]
@@ -1172,13 +1356,13 @@ def task_prove_broadword_select_and_nextbit(args: Tuple[str, str, str, str, str,
 
         s3 = make_solver(pure_bv=True)
         s3.add(*assump3)
-        prove_unsat(s3, f"{fname}@Stage3: bit1 == precomp[rem_in_j<<8 | byte_j] + 8*j",
-                    end3.regs["AX"] != exp_bit1)
+        prove_unsat(s3, f"{fname}@Stage3: bit1 == precomp[rem_in_j<<8 | byte_j] + 8*j", end3.regs["AX"] != exp_bit1)
         exp_p1 = z3.ZeroExt(32, word_idx3 << 6) + exp_bit1
         prove_unsat(s3, f"{fname}@Stage3: DX == (l<<6) + bit1", end3.regs["DX"] != exp_p1)
         prove_unsat(s3, f"{fname}@Stage3: R12 preserved as word", end3.regs["R12"] != word3)
+        _assert_regs_preserved(s3, end3, saved3, f"{fname}@Stage3")
 
-    # --- Stage 4 (Lemma B): Exact QF_BV BSFQ same-word / next-word p2 finding ∀ b1 ∈ [b_start, b_end) ---
+    # --- Stage 4 (Lemma B): Exact QF_BV BSFQ same-word / next-word p2 finding ---
     for b1 in range(b_start, b_end):
         word = z3.BitVec(f"{fname}_wb_{b1}", 64)
         word_next = z3.BitVec(f"{fname}_wnb_{b1}", 64)
@@ -1191,14 +1375,19 @@ def task_prove_broadword_select_and_nextbit(args: Tuple[str, str, str, str, str,
             mems={"bits": (bits_mem, 8, idx64 + 2)},
             base_addrs={1: "bits"},
         )
+        live_b = _fresh_fused_live_regs(f"{fname}_lb_{b1}")
+        saved_b = {r: live_b[r] for r in ("R8", "R10", "R11", "R14", "R15", "BX")}
+        for r, v in saved_b.items():
+            st.regs[r] = v
         st.regs["R9"] = make_base_ptr(1)
+        saved_b["R9"] = st.regs["R9"]
         st.regs["SI"] = idx64
         st.regs["R12"] = word
         st.regs["AX"] = z3.BitVecVal(b1, 64)
         p1_val = z3.ZeroExt(32, word_idx << 6) + z3.BitVecVal(b1, 64)
         st.regs["DX"] = p1_val
 
-        assumptions = [z3.ULT(word_idx, 1 << 24), z3.Extract(b1, b1, word) == 1, word_next != 0]
+        assumptions = [z3.ULT(word_idx, (1 << 25) - 2), z3.Extract(b1, b1, word) == 1, word_next != 0]
         if b1 == 63:
             has_higher = z3.BoolVal(False)
             next_bit_in_word = z3.BitVecVal(64, 64)
@@ -1208,7 +1397,7 @@ def task_prove_broadword_select_and_nextbit(args: Tuple[str, str, str, str, str,
             for j in range(63, b1, -1):
                 next_bit_in_word = z3.If(z3.Extract(j, j, word) == 1, z3.BitVecVal(j, 64), next_bit_in_word)
 
-        paths = run_symbolic_paths(fn, st, assumptions, start_pc=cut_pc, stop_pcs={next_pc, have_pc}, pure_bv=True)
+        paths = run_symbolic_paths(fn, st, assumptions, start_pc=cut_pc, stop_pcs={next_pc, have_pc}, pure_bv=True, covered=cov)
         expected_paths = 1 if b1 == 63 else 2
         assert len(paths) == expected_paths
 
@@ -1218,7 +1407,7 @@ def task_prove_broadword_select_and_nextbit(args: Tuple[str, str, str, str, str,
             s.add(*assumptions, *end_st.path_cond)
             if end_pc == next_pc:
                 prove_unsat(s, f"{fname}(b1={b1}): next_word iff no higher bit", has_higher)
-                paths2 = run_symbolic_paths(fn, end_st, assumptions, start_pc=end_pc, stop_pcs={have_pc}, pure_bv=True)
+                paths2 = run_symbolic_paths(fn, end_st, assumptions, start_pc=end_pc, stop_pcs={have_pc}, pure_bv=True, covered=cov)
                 assert len(paths2) == 1
                 _, st2 = paths2[0]
                 check_obligations(st2, assumptions, f"{fname}(b1={b1})@next_word", pure_bv=True)
@@ -1227,21 +1416,46 @@ def task_prove_broadword_select_and_nextbit(args: Tuple[str, str, str, str, str,
                 exp_p2 = z3.ZeroExt(32, (word_idx + 1) << 6) + z3_tzcnt(word_next, 64)
                 prove_unsat(s2, f"{fname}(b1={b1}): next_word p1 exact", st2.regs["R12"] != p1_val)
                 prove_unsat(s2, f"{fname}(b1={b1}): next_word p2 exact", st2.regs["R13"] != exp_p2)
+                _assert_regs_preserved(s2, st2, saved_b, f"{fname}(b1={b1})@next_word")
             else:
                 prove_unsat(s, f"{fname}(b1={b1}): same-word iff higher bit set", z3.Not(has_higher))
                 exp_p2 = z3.ZeroExt(32, word_idx << 6) + next_bit_in_word
                 prove_unsat(s, f"{fname}(b1={b1}): same-word p1 exact", end_st.regs["R12"] != p1_val)
                 prove_unsat(s, f"{fname}(b1={b1}): same-word p2 exact", end_st.regs["R13"] != exp_p2)
+                _assert_regs_preserved(s, end_st, saved_b, f"{fname}(b1={b1})@same_word")
 
-    return f"Broadword Stage1-3 & BSFQ next-bit: {fname} bits [{b_start}..{b_end-1}] (∀2^64 words)"
+        # Multi-word zero-skip loopback proof (b1 == 63: bits[l+1] == 0, bits[l+2] != 0)
+        if b1 == 63:
+            word_z2 = z3.BitVec(f"{fname}_wn2", 64)
+            bits_mem2 = make_bv_mem_lookup([(idx64, word), (idx64 + 1, z3.BitVecVal(0, 64)), (idx64 + 2, word_z2)], 8, 64)
+            st_z = SymState(
+                regs=fresh_regs(), xmm={}, ymm={}, fp={},
+                mems={"bits": (bits_mem2, 8, idx64 + 3)},
+                base_addrs={1: "bits"},
+            )
+            st_z.regs["R9"] = make_base_ptr(1)
+            st_z.regs["SI"] = idx64
+            st_z.regs["DX"] = p1_val
+            assump_z = [z3.ULT(word_idx, (1 << 25) - 3), word_z2 != 0]
+            paths_z = run_symbolic_paths(fn, st_z, assump_z, start_pc=next_pc, stop_pcs={have_pc}, pure_bv=True, covered=cov)
+            assert len(paths_z) == 1
+            _, st_z2 = paths_z[0]
+            check_obligations(st_z2, assump_z, f"{fname}@next_word_2skip", pure_bv=True)
+            sz = make_solver(pure_bv=True)
+            sz.add(*assump_z, *st_z2.path_cond)
+            exp_p2_2 = z3.ZeroExt(32, (word_idx + 2) << 6) + z3_tzcnt(word_z2, 64)
+            prove_unsat(sz, f"{fname}: 2-word zero-skip p1 exact", st_z2.regs["R12"] != p1_val)
+            prove_unsat(sz, f"{fname}: 2-word zero-skip p2 exact", st_z2.regs["R13"] != exp_p2_2)
+
+    return (f"Broadword Stage1-3 & BSFQ next-bit: {fname} bits [{b_start}..{b_end-1}] (∀2^64 words)", {fname: cov})
 
 
-def task_prove_index_byte(args: Tuple[str, str, int]) -> str:
+def task_prove_index_byte(args: Tuple[str, str, int]) -> TaskResult:
     repo_root, fname, length = args
     _, funcs = _load_funcs(repo_root)
     fn = funcs[fname]
+    cov: Set[int] = set()
 
-    # Pure QF_BV byte buffer of size length+32 (each byte is an independent symbolic BitVec(8)!)
     buf_bytes = [z3.BitVec(f"{fname}_b_{length}_{i}", 8) for i in range(length + 32)]
     target = z3.BitVec(f"{fname}_t_{length}", 8)
 
@@ -1258,7 +1472,7 @@ def task_prove_index_byte(args: Tuple[str, str, int]) -> str:
         mems={"buf": (buf_lookup, 1, z3.BitVecVal(length + 32, 64))},
         base_addrs={1: "buf"},
     )
-    paths = run_symbolic_paths(fn, st, [], start_pc=0, pure_bv=True)
+    paths = run_symbolic_paths(fn, st, [], start_pc=0, pure_bv=True, covered=cov)
     assert len(paths) >= 1
 
     spec = z3.BitVecVal(-1 & 0xFFFFFFFF, 32)
@@ -1271,13 +1485,15 @@ def task_prove_index_byte(args: Tuple[str, str, int]) -> str:
         s.add(*end_st.path_cond)
         prove_unsat(s, f"{fname}(len={length}) == indexByteSpec", end_st.fp["ret"] != spec)
 
-    return f"indexByte: {fname}(len={length}, {len(paths)} paths, ∀bytes+padding)"
+    return (f"indexByte: {fname}(len={length}, {len(paths)} paths, ∀bytes+padding)", {fname: cov})
 
 
-def task_prove_rank_scan(args: Tuple[str, str, Any, str, str, str, str, bool]) -> str:
+def task_prove_rank_scan(args: Tuple[str, str, Any, str, str, str, str, bool]) -> TaskResult:
     repo_root, fname, start_spec, found_lbl, ranks_r, sl_r, nth_r, from_entry = args
     _, funcs = _load_funcs(repo_root)
     fn = funcs[fname]
+    cov: Set[int] = set()
+    is_fused = not from_entry
 
     if from_entry:
         start_pc = 0
@@ -1298,13 +1514,13 @@ def task_prove_rank_scan(args: Tuple[str, str, Any, str, str, str, str, bool]) -
         sl_mem = make_bv_mem_lookup([(b64, z3.BitVecVal(0, 32)), (b64 + 1, z3.BitVecVal(span, 32))], 4, 32)
 
         assumptions = [
-            nth >= 1, nth < (1 << 28),
+            nth >= 1, nth <= (1 << 30),
             ranks_bv[0] < nth, nth <= ranks_bv[span + 1],
         ]
         for j in range(span + 1):
             assumptions.append(ranks_bv[j] >= 0)
             assumptions.append(ranks_bv[j] <= ranks_bv[j + 1])
-            assumptions.append(ranks_bv[j + 1] < (1 << 29))
+            assumptions.append(ranks_bv[j + 1] <= (1 << 30))
 
         st = SymState(
             regs=fresh_regs(), xmm={}, ymm={},
@@ -1312,11 +1528,21 @@ def task_prove_rank_scan(args: Tuple[str, str, Any, str, str, str, str, bool]) -
             mems={"ranks": (ranks_mem, 4, z3.BitVecVal(span + 2, 64)), "sl": (sl_mem, 4, b64 + 2)},
             base_addrs={1: "ranks", 2: "sl"},
         )
+        saved_live: Dict[str, z3.BitVecRef] = {}
+        if is_fused:
+            live = _fresh_fused_live_regs(f"{fname}_rs_{span}")
+            for r in ("R8", "R9", "R14", "R15"):
+                st.regs[r] = live[r]
+                saved_live[r] = live[r]
         st.regs[ranks_r] = make_base_ptr(1)
         st.regs[sl_r] = make_base_ptr(2)
         st.regs["BX"] = z3.ZeroExt(32, nth - 1)
+        if is_fused:
+            saved_live[ranks_r] = st.regs[ranks_r]
+            saved_live[sl_r] = st.regs[sl_r]
+            saved_live["BX"] = st.regs["BX"]
 
-        paths = run_symbolic_paths(fn, st, assumptions, start_pc=start_pc, stop_pcs={found_pc}, pure_bv=True)
+        paths = run_symbolic_paths(fn, st, assumptions, start_pc=start_pc, stop_pcs={found_pc}, pure_bv=True, covered=cov)
         assert len(paths) >= 1
         for _, end_st in paths:
             check_obligations(end_st, assumptions, f"{fname}(span={span})", pure_bv=True)
@@ -1329,16 +1555,24 @@ def task_prove_rank_scan(args: Tuple[str, str, Any, str, str, str, str, bool]) -
                 s, f"{fname}(span={span}): 0<=SI<=span & ranks[SI] < nth <= ranks[SI+1]",
                 z3.Not(z3.And(z3.ULE(si, span), r_si < nth, nth <= r_si1)),
             )
+            if is_fused:
+                _assert_regs_preserved(s, end_st, saved_live, f"{fname}(span={span})@rankScan")
 
-    return f"Rank scan loop (sl32+scan8+scan1): {fname} spans={list(spans)}"
+    return (f"Rank scan loop (sl32+scan8+scan1): {fname} spans={list(spans)}", {fname: cov})
 
 
-def task_prove_fused_search_step(args: Tuple[str, str, str, str, str, str, str]) -> str:
+def task_prove_fused_search_step(args: Tuple[str, str, str, str, str, str, str]) -> TaskResult:
+    """
+    Prove complete single-character step, AVX2/SSE2 loops & boundaries (deg=0,1,16,17,32,33),
+    *_notfound -> RET epilogue, child-range update, loop-back (sLen > 1) & exit (sLen == 1),
+    and live-register preservation for a fused Search function!
+    """
     repo_root, fname, loop_lbl, sel_lbl, have_lbl, nf_lbl, done_lbl = args
     _, funcs = _load_funcs(repo_root)
     fn = funcs[fname]
+    cov: Set[int] = set()
 
-    for deg in (0, 1, 8, 20):
+    for deg in (0, 1, 16, 17, 32, 33):
         node_bytes = [z3.BitVec(f"{fname}_n_{deg}_{i}", 8) for i in range(deg + 32)]
         b_char = z3.BitVec(f"{fname}_c_{deg}", 8)
         fc = z3.BitVec(f"{fname}_fc_{deg}", 32)
@@ -1364,15 +1598,20 @@ def task_prove_fused_search_step(args: Tuple[str, str, str, str, str, str, str])
             },
             base_addrs={1: "nodes", 2: "s"},
         )
+        live = _fresh_fused_live_regs(f"{fname}_st_{deg}")
         st.regs["R8"] = make_base_ptr(1)
+        st.regs["R9"] = live["R9"]
+        st.regs["R10"] = live["R10"]
+        st.regs["R11"] = live["R11"]
         st.regs["R12"] = fc64
         st.regs["R13"] = z3.ZeroExt(32, ac)
         st.regs["R14"] = make_base_ptr(2)
-        st.regs["R15"] = z3.BitVecVal(1, 64)
+        st.regs["R15"] = live["R15"]
+        saved_live = {"R8": st.regs["R8"], "R9": live["R9"], "R10": live["R10"], "R11": live["R11"], "R15": live["R15"]}
 
-        assumptions = [z3.ULT(fc, 1 << 24)]
-        stop_pcs = {fn.labels[sel_lbl], fn.labels[nf_lbl]}
-        paths = run_symbolic_paths(fn, st, assumptions, start_pc=fn.labels[loop_lbl], stop_pcs=stop_pcs, pure_bv=True)
+        assumptions = [z3.ULT(fc, (1 << 30) - 64)]
+        # Stop at sel_lbl on hit; let miss run ALL THE WAY through *_notfound -> RET!
+        paths = run_symbolic_paths(fn, st, assumptions, start_pc=fn.labels[loop_lbl], stop_pcs={fn.labels[sel_lbl]}, pure_bv=True, covered=cov)
         assert len(paths) >= 1
 
         rel_spec = z3.BitVecVal(-1 & 0xFFFFFFFF, 32)
@@ -1383,47 +1622,77 @@ def task_prove_fused_search_step(args: Tuple[str, str, str, str, str, str, str])
             check_obligations(end_st, assumptions, f"{fname}(deg={deg})", pure_bv=True)
             s = make_solver(pure_bv=True)
             s.add(*assumptions, *end_st.path_cond)
-            if end_pc == fn.labels[nf_lbl]:
+            if end_pc != fn.labels[sel_lbl]:
+                # Reached RET via *_notfound!
                 prove_unsat(s, f"{fname}(deg={deg}): notfound iff absent",
                             rel_spec != z3.BitVecVal(-1 & 0xFFFFFFFF, 32))
+                prove_unsat(s, f"{fname}(deg={deg}): notfound outNode == -1",
+                            end_st.fp["outNode"] != z3.BitVecVal(-1 & 0xFFFFFFFF, 32))
+                prove_unsat(s, f"{fname}(deg={deg}): notfound outFirst == 0", end_st.fp["outFirst"] != 0)
+                prove_unsat(s, f"{fname}(deg={deg}): notfound outAfter == 0", end_st.fp["outAfter"] != 0)
             else:
                 prove_unsat(s, f"{fname}(deg={deg}): found node k == fc + indexByte",
                             z3.Extract(31, 0, end_st.regs["BX"]) != fc + rel_spec)
                 prove_unsat(s, f"{fname}(deg={deg}): sPtr advanced by 1",
                             end_st.regs["R14"] != make_base_ptr(2) + 1)
+                _assert_regs_preserved(s, end_st, saved_live, f"{fname}(deg={deg})@hit")
 
-    # Child-range update & exit
+    # Child-range update, loop-back (sLen > 1) AND exit (sLen == 1) from have_lbl
     k = z3.BitVec(f"{fname}_k", 32)
     p1 = z3.BitVec(f"{fname}_p1", 32)
     p2 = z3.BitVec(f"{fname}_p2", 32)
+    rem_len = z3.BitVec(f"{fname}_remlen", 64)
+    live2 = _fresh_fused_live_regs(f"{fname}_hp")
     st2 = SymState(regs=fresh_regs(), xmm={}, ymm={}, fp={}, mems={}, base_addrs={})
+    for r in ("R8", "R9", "R10", "R11", "R14"):
+        st2.regs[r] = live2[r]
+    saved2 = {r: live2[r] for r in ("R8", "R9", "R10", "R11", "R14")}
     st2.regs["BX"] = z3.ZeroExt(32, k)
     st2.regs["R12"] = z3.ZeroExt(32, p1)
     st2.regs["R13"] = z3.ZeroExt(32, p2)
-    st2.regs["R15"] = z3.BitVecVal(1, 64)
-    paths2 = run_symbolic_paths(fn, st2, [], start_pc=fn.labels[have_lbl], pure_bv=True)
-    assert len(paths2) == 1
-    _, end2 = paths2[0]
-    s2 = make_solver(pure_bv=True)
-    prove_unsat(s2, f"{fname}: outNode == k", end2.fp["outNode"] != k)
-    prove_unsat(s2, f"{fname}: outFirst == p1 - k", end2.fp["outFirst"] != (p1 - k))
-    prove_unsat(s2, f"{fname}: outAfter == p2 - k - 1", end2.fp["outAfter"] != (p2 - k - 1))
+    st2.regs["R15"] = rem_len
 
-    return f"Fused Search step & exit: {fname} (deg=0,1,8,20)"
+    assump2 = [rem_len >= 1, rem_len < (1 << 30)]
+    loop_pc = fn.labels[loop_lbl]
+    paths2 = run_symbolic_paths(fn, st2, assump2, start_pc=fn.labels[have_lbl], stop_pcs={loop_pc}, pure_bv=True, covered=cov)
+    assert len(paths2) == 2
+    for end_pc, end2 in paths2:
+        s2 = make_solver(pure_bv=True)
+        s2.add(*assump2, *end2.path_cond)
+        if end_pc == loop_pc:
+            prove_unsat(s2, f"{fname}: loops back iff rem_len > 1", rem_len == 1)
+            prove_unsat(s2, f"{fname}: R12 == p1 - k", z3.Extract(31, 0, end2.regs["R12"]) != (p1 - k))
+            prove_unsat(s2, f"{fname}: R13 == p2 - k - 1", z3.Extract(31, 0, end2.regs["R13"]) != (p2 - k - 1))
+            prove_unsat(s2, f"{fname}: R15 decremented", end2.regs["R15"] != rem_len - 1)
+            _assert_regs_preserved(s2, end2, saved2, f"{fname}@have_pair_loop")
+        else:
+            prove_unsat(s2, f"{fname}: exits iff rem_len == 1", rem_len != 1)
+            prove_unsat(s2, f"{fname}: outNode == k", end2.fp["outNode"] != k)
+            prove_unsat(s2, f"{fname}: outFirst == p1 - k", end2.fp["outFirst"] != (p1 - k))
+            prove_unsat(s2, f"{fname}: outAfter == p2 - k - 1", end2.fp["outAfter"] != (p2 - k - 1))
+
+    return (f"Fused Search step, loops & exit: {fname} (deg=0,1,16,17,32,33)", {fname: cov})
 
 
-def task_prove_fused_prefix_step(args: Tuple[str, str, str, str, str, str]) -> str:
-    repo_root, fname, loop_lbl, leaf_lbl, after_lbl, done_lbl = args
+def task_prove_fused_prefix_step(args: Tuple[str, str, str, str, str, str, str]) -> TaskResult:
+    """
+    Prove complete SearchPrefix step (deg=0,1,16,17,32,33), miss -> RET, BTQ leaf
+    check, *_after_leaf termination vs continue, *_have_pair -> *_char_loop child
+    range update, and live-register preservation!
+    """
+    repo_root, fname, loop_lbl, leaf_lbl, after_lbl, have_lbl, done_lbl = args
     _, funcs = _load_funcs(repo_root)
     fn = funcs[fname]
+    cov: Set[int] = set()
 
-    # 1. Edge lookup step (deg=0,1,8,20 -> leaf_lbl or done_lbl)
-    for deg in (0, 1, 8, 20):
+    # 1. Edge lookup step (deg=0,1,16,17,32,33 -> leaf_lbl on hit, RET via done_lbl on miss!)
+    for deg in (0, 1, 16, 17, 32, 33):
         node_bytes = [z3.BitVec(f"{fname}_n_{deg}_{i}", 8) for i in range(deg + 32)]
         b_char = z3.BitVec(f"{fname}_c_{deg}", 8)
         fc = z3.BitVec(f"{fname}_fc_{deg}", 32)
         fc64 = z3.ZeroExt(32, fc)
         ac = fc + z3.BitVecVal(deg, 32)
+        prev_m = z3.BitVec(f"{fname}_pm_{deg}", 64)
 
         def nodes_lookup(offset: z3.BitVecRef, width_bytes: int) -> z3.BitVecRef:
             rel = z3.simplify(z3.Extract(31, 0, offset) - fc)
@@ -1437,22 +1706,26 @@ def task_prove_fused_prefix_step(args: Tuple[str, str, str, str, str, str]) -> s
             return b_char
 
         st = SymState(
-            regs=fresh_regs(), xmm={}, ymm={}, fp={},
+            regs=fresh_regs(), xmm={}, ymm={}, fp={"ret": prev_m},
             mems={
                 "nodes": (nodes_lookup, 1, z3.ZeroExt(32, ac) + 32),
                 "s": (s_lookup, 1, z3.BitVecVal(1, 64)),
             },
             base_addrs={1: "nodes", 2: "s"},
         )
+        live = _fresh_fused_live_regs(f"{fname}_st_{deg}")
         st.regs["R8"] = make_base_ptr(1)
+        st.regs["R9"] = live["R9"]
+        st.regs["R10"] = live["R10"]
+        st.regs["R11"] = live["R11"]
         st.regs["R12"] = fc64
         st.regs["R13"] = z3.ZeroExt(32, ac)
         st.regs["R14"] = make_base_ptr(2)
         st.regs["R15"] = make_base_ptr(2) + 1
+        saved_live = {"R8": st.regs["R8"], "R9": live["R9"], "R10": live["R10"], "R11": live["R11"], "R15": st.regs["R15"]}
 
-        assumptions = [z3.ULT(fc, 1 << 24)]
-        stop_pcs = {fn.labels[leaf_lbl], fn.labels[done_lbl]}
-        paths = run_symbolic_paths(fn, st, assumptions, start_pc=fn.labels[loop_lbl], stop_pcs=stop_pcs, pure_bv=True)
+        assumptions = [z3.ULT(fc, (1 << 30) - 64)]
+        paths = run_symbolic_paths(fn, st, assumptions, start_pc=fn.labels[loop_lbl], stop_pcs={fn.labels[leaf_lbl]}, pure_bv=True, covered=cov)
         assert len(paths) >= 1
 
         rel_spec = z3.BitVecVal(-1 & 0xFFFFFFFF, 32)
@@ -1463,53 +1736,93 @@ def task_prove_fused_prefix_step(args: Tuple[str, str, str, str, str, str]) -> s
             check_obligations(end_st, assumptions, f"{fname}(deg={deg})", pure_bv=True)
             s = make_solver(pure_bv=True)
             s.add(*assumptions, *end_st.path_cond)
-            if end_pc == fn.labels[done_lbl]:
+            if end_pc != fn.labels[leaf_lbl]:
                 prove_unsat(s, f"{fname}(deg={deg}): stops iff absent",
                             rel_spec != z3.BitVecVal(-1 & 0xFFFFFFFF, 32))
+                prove_unsat(s, f"{fname}(deg={deg}): ret unchanged on miss", end_st.fp["ret"] != prev_m)
             else:
                 prove_unsat(s, f"{fname}(deg={deg}): found node k == fc + indexByte",
                             z3.Extract(31, 0, end_st.regs["BX"]) != fc + rel_spec)
+                prove_unsat(s, f"{fname}(deg={deg}): sPtr advanced by 1",
+                            end_st.regs["R14"] != make_base_ptr(2) + 1)
+                _assert_regs_preserved(s, end_st, saved_live, f"{fname}(deg={deg})@hit")
 
-    # 2. BTQ leaf bit check + matchedLength (R14 - sPtr) update
+    # 2. BTQ leaf bit check + matchedLength update + *_after_leaf termination/continue check!
     k = z3.BitVec(f"{fname}_k", 32)
     leaves_len = z3.BitVec(f"{fname}_llen", 64)
     prev_matched = z3.BitVec(f"{fname}_prev_m", 64)
     char_pos = z3.BitVec(f"{fname}_pos", 64)
+    total_len = z3.BitVec(f"{fname}_tlen", 64)
     leaf_word = z3.BitVec(f"{fname}_lword", 64)
     w_idx = z3.ZeroExt(32, z3.LShR(k, 6))
     leaves_mem = make_bv_mem_lookup([(w_idx, leaf_word)], 8, 64)
 
+    live_l = _fresh_fused_live_regs(f"{fname}_lf")
     st_l = SymState(
         regs=fresh_regs(), xmm={}, ymm={},
         fp={"leaves": make_base_ptr(1), "leavesLen": leaves_len, "sPtr": make_base_ptr(2), "ret": prev_matched},
         mems={"leaves": (leaves_mem, 8, leaves_len)},
         base_addrs={1: "leaves", 2: "s"},
     )
+    for r in ("R8", "R9", "R10", "R11"):
+        st_l.regs[r] = live_l[r]
     st_l.regs["BX"] = z3.ZeroExt(32, k)
     st_l.regs["R14"] = make_base_ptr(2) + char_pos
+    st_l.regs["R15"] = make_base_ptr(2) + total_len
+    saved_l = {"R8": live_l["R8"], "R9": live_l["R9"], "R10": live_l["R10"], "R11": live_l["R11"],
+               "R14": st_l.regs["R14"], "R15": st_l.regs["R15"], "BX": st_l.regs["BX"]}
 
-    assumptions = [z3.ULT(k, 1 << 28), leaves_len >= 0, leaves_len < (1 << 24), char_pos >= 1, char_pos < (1 << 24)]
-    paths_l = run_symbolic_paths(fn, st_l, assumptions, start_pc=fn.labels[leaf_lbl], stop_pcs={fn.labels[after_lbl]}, pure_bv=True)
-    assert len(paths_l) == 3
+    assumptions = [
+        z3.ULT(k, 1 << 30), leaves_len >= 0, leaves_len < (1 << 25),
+        char_pos >= 1, char_pos <= total_len, total_len < (1 << 30),
+    ]
+    select_start_pc = fn.labels[after_lbl] + 2
+    paths_l = run_symbolic_paths(fn, st_l, assumptions, start_pc=fn.labels[leaf_lbl], stop_pcs={select_start_pc}, pure_bv=True, covered=cov)
+    assert len(paths_l) == 6  # 3 leaf outcomes x 2 loop-end outcomes (char_pos == total_len vs < total_len)
 
     bit_off = z3.ZeroExt(32, k & 63)
     leaf_is_set = z3.And(w_idx < leaves_len, z3.Extract(0, 0, z3.LShR(leaf_word, bit_off)) == 1)
     expected_ret = z3.If(leaf_is_set, char_pos, prev_matched)
 
-    for _, end_st in paths_l:
-        check_obligations(end_st, assumptions, f"{fname}@check_leaf", pure_bv=True)
+    for end_pc, end_st in paths_l:
+        check_obligations(end_st, assumptions, f"{fname}@check_leaf_and_after", pure_bv=True)
         s = make_solver(pure_bv=True)
         s.add(*assumptions, *end_st.path_cond)
         prove_unsat(s, f"{fname}: BTQ leaf check & matchedLength == spec", end_st.fp["ret"] != expected_ret)
+        if end_pc == select_start_pc:
+            prove_unsat(s, f"{fname}: continues to select iff R14 < R15", char_pos >= total_len)
+            _assert_regs_preserved(s, end_st, saved_l, f"{fname}@after_leaf_continue")
+        else:
+            prove_unsat(s, f"{fname}: returns iff R14 >= R15", char_pos < total_len)
 
-    return f"Fused SearchPrefix step & BTQ leaf: {fname} (deg=0,1,8,20)"
+    # 3. *_have_pair -> *_char_loop child-range update & live-register preservation
+    k2 = z3.BitVec(f"{fname}_k2", 32)
+    p1 = z3.BitVec(f"{fname}_p1", 32)
+    p2 = z3.BitVec(f"{fname}_p2", 32)
+    live_h = _fresh_fused_live_regs(f"{fname}_hp")
+    st_h = SymState(regs=fresh_regs(), xmm={}, ymm={}, fp={}, mems={}, base_addrs={})
+    for r in ("R8", "R9", "R10", "R11", "R14", "R15"):
+        st_h.regs[r] = live_h[r]
+    saved_h = {r: live_h[r] for r in ("R8", "R9", "R10", "R11", "R14", "R15")}
+    st_h.regs["BX"] = z3.ZeroExt(32, k2)
+    st_h.regs["R12"] = z3.ZeroExt(32, p1)
+    st_h.regs["R13"] = z3.ZeroExt(32, p2)
+    paths_h = run_symbolic_paths(fn, st_h, [], start_pc=fn.labels[have_lbl], stop_pcs={fn.labels[loop_lbl]}, pure_bv=True, covered=cov)
+    assert len(paths_h) == 1
+    _, end_h = paths_h[0]
+    sh = make_solver(pure_bv=True)
+    prove_unsat(sh, f"{fname}@have_pair: R12 == p1 - k", z3.Extract(31, 0, end_h.regs["R12"]) != (p1 - k2))
+    prove_unsat(sh, f"{fname}@have_pair: R13 == p2 - k - 1", z3.Extract(31, 0, end_h.regs["R13"]) != (p2 - k2 - 1))
+    _assert_regs_preserved(sh, end_h, saved_h, f"{fname}@have_pair")
+
+    return (f"Fused SearchPrefix step, BTQ leaf & loop: {fname} (deg=0,1,16,17,32,33)", {fname: cov})
 
 
-def _run_job(job: Tuple[str, Callable[[Any], str], Any]) -> Tuple[str, str, float]:
+def _run_job(job: Tuple[str, Callable[[Any], TaskResult], Any]) -> Tuple[str, str, Dict[str, Set[int]], float]:
     job_name, fn, arg = job
     t0 = time.perf_counter()
-    msg = fn(arg)
-    return job_name, msg, time.perf_counter() - t0
+    msg, cov = fn(arg)
+    return job_name, msg, cov, time.perf_counter() - t0
 
 
 # ---------------------------------------------------------------------------
@@ -1551,8 +1864,9 @@ def main() -> int:
     )
 
     # Schedule longest proof shards first (LPT scheduling) to maximize multi-core utilization.
-    jobs: List[Tuple[str, Callable[[Any], str], Any]] = [
+    jobs: List[Tuple[str, Callable[[Any], TaskResult], Any]] = [
         ("static", task_static_and_precomp, repo_root),
+        ("prologues", task_prove_fused_prologues, repo_root),
     ]
 
     # indexByte SSE2 & Hybrid AVX2 across all boundary lengths (largest first)
@@ -1602,7 +1916,7 @@ def main() -> int:
                 (repo_root, *spec, r0, r0 + 8),
             ))
 
-    # Fused Search & SearchPrefix single-step + BTQ leaf equivalence
+    # Fused Search & SearchPrefix single-step + loops + BTQ leaf + exit equivalence
     search_specs = [
         ("searchFusedHybridAVX2BMI2Asm", "sfh_char_loop", "sfh_select", "sfh_have_pair", "sfh_notfound", "sfh_done"),
         ("searchFusedSSE2BMI2Asm", "sfs_char_loop", "sfs_select", "sfs_have_pair", "sfs_notfound", "sfs_done"),
@@ -1612,9 +1926,9 @@ def main() -> int:
         jobs.append((f"fusedSearch:{spec[0]}", task_prove_fused_search_step, (repo_root, *spec)))
 
     prefix_specs = [
-        ("searchPrefixFusedHybridAVX2BMI2Asm", "sph_char_loop", "sph_check_leaf", "sph_after_leaf", "sph_done"),
-        ("searchPrefixFusedSSE2BMI2Asm", "sps_char_loop", "sps_check_leaf", "sps_after_leaf", "sps_done"),
-        ("searchPrefixFusedNoBMI2Asm", "spnb_char_loop", "spnb_check_leaf", "spnb_after_leaf", "spnb_done"),
+        ("searchPrefixFusedHybridAVX2BMI2Asm", "sph_char_loop", "sph_check_leaf", "sph_after_leaf", "sph_have_pair", "sph_done"),
+        ("searchPrefixFusedSSE2BMI2Asm", "sps_char_loop", "sps_check_leaf", "sps_after_leaf", "sps_have_pair", "sps_done"),
+        ("searchPrefixFusedNoBMI2Asm", "spnb_char_loop", "spnb_check_leaf", "spnb_after_leaf", "spnb_have_pair", "spnb_done"),
     ]
     for spec in prefix_specs:
         jobs.append((f"fusedPrefix:{spec[0]}", task_prove_fused_prefix_step, (repo_root, *spec)))
@@ -1623,9 +1937,12 @@ def main() -> int:
     print(f"Scheduled {total_jobs} formal proof obligations across {workers} workers...", flush=True)
 
     done = 0
+    total_cov: Dict[str, Set[int]] = {}
     if workers == 1:
         for job in jobs:
-            job_name, msg, dt = _run_job(job)
+            job_name, msg, cov, dt = _run_job(job)
+            for fn_k, pcs in cov.items():
+                total_cov.setdefault(fn_k, set()).update(pcs)
             done += 1
             elapsed = time.perf_counter() - t_total
             print(f"  [{done:3d}/{total_jobs}] ({elapsed:6.2f}s | task {dt:5.2f}s) [PROVED] {msg}", flush=True)
@@ -1633,7 +1950,9 @@ def main() -> int:
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
             future_to_name = {ex.submit(_run_job, job): job[0] for job in jobs}
             for fut in concurrent.futures.as_completed(future_to_name):
-                job_name, msg, dt = fut.result()
+                job_name, msg, cov, dt = fut.result()
+                for fn_k, pcs in cov.items():
+                    total_cov.setdefault(fn_k, set()).update(pcs)
                 done += 1
                 elapsed = time.perf_counter() - t_total
                 if args.verbose or not (job_name.startswith("bmi2:") or job_name.startswith("broadword:")) or done % 8 == 0 or done == total_jobs:
@@ -1641,9 +1960,30 @@ def main() -> int:
                 else:
                     print(f"  [{done:3d}/{total_jobs}] ({elapsed:6.2f}s | task {dt:5.2f}s) [PROVED] {job_name}", flush=True)
 
+    # Formally assert 100.0% symbolic instruction coverage of ALL non-cpuid/xgetbv functions!
+    _, all_funcs = _load_funcs(repo_root)
+    covered_count = 0
+    target_count = 0
+    uncovered_details: List[str] = []
+    for fname, fn in all_funcs.items():
+        if fname in ("cpuid", "xgetbv"):
+            continue
+        target_count += len(fn.insns)
+        pcs = total_cov.get(fname, set())
+        covered_count += len(pcs)
+        missing = sorted(set(range(len(fn.insns))) - pcs)
+        if missing:
+            lines = [f"L{fn.insns[p].line_no}({fn.insns[p].raw})" for p in missing]
+            uncovered_details.append(f"  {fname}: {len(missing)} uncovered: {', '.join(lines[:8])}")
+    if uncovered_details:
+        raise AssertionError(
+            f"Symbolic coverage incomplete ({covered_count}/{target_count}):\n" + "\n".join(uncovered_details)
+        )
+
     print(
-        f"\nALL {total_jobs} FORMAL SMT PROOF OBLIGATIONS PASSED "
-        f"({time.perf_counter() - t_total:.2f}s wall-clock, workers={workers}, Z3 {z3.get_version_string()}).",
+        f"\nALL {total_jobs} FORMAL SMT PROOF OBLIGATIONS PASSED | "
+        f"Symbolic instruction coverage: {covered_count}/{target_count} (100.0%, excl. cpuid/xgetbv) | "
+        f"{time.perf_counter() - t_total:.2f}s wall-clock (workers={workers}, Z3 {z3.get_version_string()}).",
         flush=True,
     )
     return 0

@@ -11,6 +11,9 @@ import (
 // SSE2+BMI2, No-BMI2 SSE2+Broadword) as well as the pure-Go scalar path against
 // identical queries, verifying bit-for-bit agreement on Search, SearchPrefix,
 // Next, and indexByte across small, large, and full 256-fanout nodes.
+//
+// Do not mark this test t.Parallel(): it temporarily mutates package-level CPU
+// feature flags to exercise fallback tiers.
 func TestAMD64DispatchTiers(t *testing.T) {
 	origAVX2 := x86HasAVX2
 	origBMI2 := x86HasFastBMI2

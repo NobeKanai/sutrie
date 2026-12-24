@@ -12,9 +12,10 @@
          For any valid bitset, the target word w* of select1(nth) always lies within
          [sl32(nth / 32), sl32(nth / 32 + 1)], guaranteeing scan_8 + scan_1 terminates
          in bounds at the unique word with ranks[w*] < nth <= ranks[w* + 1].
-    3. `tzcnt_pdep_eq_select1`:
-         For ANY bit-width N (including N = 64), word w, and rank r < popcnt(w, N),
-         TZCNT(PDEP(1 << r, w)) = select1(w, r). Closes the BMI2 cut-rule proof.
+    3. `tzcnt64_pdep64_eq_select1`:
+         Derives single-bit `PDEP` from the general Intel SDM bit-deposit semantics
+         `pdepBit src mask` and proves `TZCNT(PDEP(1 << r, w)) = select1(w, r)` for
+         all 64-bit words and `r < popcnt64(w)`.
     4. `broadword_composition_eq_select1`:
          Composes Z3's Stage 1 (SWAR byte popcount), Stage 2 (prefix sums S_0..S_7),
          and Stage 3 (byte selection + 8-bit precomp) into exact select1(w, r) for
@@ -23,6 +24,10 @@
          When rootDegree >= 1, firstChild == 1 uniquely identifies root (u = 0).
     6. `fused_search_induction` & `fused_prefix_induction`:
          Lifts Z3's single-step assembly equivalence to arbitrary unbounded query lengths.
+    7. `rank_scan_loop_correct` & `next_word_skip_loop_correct`:
+         Unbounded inductive proofs that the `scan_8` + `scan_1` rank-search loop
+         (for any bucket span) and `next_word` zero-word skipping loop (for any run
+         of consecutive zero words) terminate in bounds with exact results.
 
   Check with:
       lean verification/SutrieProofs.lean
@@ -159,9 +164,23 @@ def popcntBelow (w : Nat → Bool) : Nat → Nat
   | 0 => 0
   | i + 1 => popcntBelow w i + if w i then 1 else 0
 
-/-- Bit `i` of Intel SDM `PDEP(1 << r, w)`: set iff `w i = true` and `popcntBelow w i = r`. -/
-def pdepSingleBit (w : Nat → Bool) (r : Nat) (i : Nat) : Bool :=
-  w i && (popcntBelow w i == r)
+/--
+  General Intel SDM `PDEP(src, mask)` bit-level semantics:
+  bit `i` of the output receives `src[k]` where `k = popcntBelow mask i` is the
+  number of set bits of `mask` strictly below `i`, if `mask[i] = 1`; else `0`.
+-/
+def pdepBit (src mask : Nat → Bool) (i : Nat) : Bool :=
+  if mask i then src (popcntBelow mask i) else false
+
+/-- Bit-vector representation of `1 << r`. -/
+def singleBit (r : Nat) (k : Nat) : Bool :=
+  k == r
+
+/-- Derived identity: `PDEP(1 << r, w)[i] = 1` iff `w[i] = 1 ∧ popcntBelow w i = r`. -/
+theorem pdepBit_singleBit (w : Nat → Bool) (r i : Nat) :
+    pdepBit (singleBit r) w i = (w i && (popcntBelow w i == r)) := by
+  unfold pdepBit singleBit
+  cases w i <;> rfl
 
 /--
   Lowest set bit index in `[k, k + len)` (returning `k + len` if none).
@@ -181,16 +200,14 @@ def select1From (w : Nat → Bool) (r : Nat) (k : Nat) : Nat → Nat
       if w k && (popcntBelow w k == r) then k
       else select1From w r (k + 1) len
 
-/-- Lemma: `popcntBelow` is strictly increasing whenever `w i = true`, so `pdepSingleBit w r`
-    is true at MOST ONCE, and hits exact index `i` whenever `r < popcntBelow w N`. -/
 theorem tzcntFrom_pdep_eq_select1From (w : Nat → Bool) (r : Nat) :
-    ∀ len k, tzcntFrom (pdepSingleBit w r) k len = select1From w r k len := by
+    ∀ len k, tzcntFrom (pdepBit (singleBit r) w) k len = select1From w r k len := by
   intro len
   induction len with
   | zero => intro k; rfl
   | succ len ih =>
     intro k
-    simp only [tzcntFrom, select1From, pdepSingleBit, ih (k + 1)]
+    simp only [tzcntFrom, select1From, pdepBit_singleBit, ih (k + 1)]
 
 theorem select1From_spec (w : Nat → Bool) (r : Nat) :
     ∀ len k, popcntBelow w k ≤ r → r < popcntBelow w (k + len) →
@@ -233,7 +250,7 @@ theorem select1From_spec (w : Nat → Bool) (r : Nat) :
 -/
 theorem tzcnt64_pdep64_eq_select1 (w : Nat → Bool) (r : Nat)
     (hr : r < popcntBelow w 64) :
-    let p := tzcntFrom (pdepSingleBit w r) 0 64
+    let p := tzcntFrom (pdepBit (singleBit r) w) 0 64
     p < 64 ∧ w p = true ∧ popcntBelow w p = r := by
   have heq := tzcntFrom_pdep_eq_select1From w r 64 0
   have hspec := select1From_spec w r 64 0 (by simp [popcntBelow]) (by simpa using hr)
@@ -380,5 +397,132 @@ theorem fused_prefix_induction {State : Type}
     | some res =>
       rcases res with ⟨s', isLeaf⟩
       exact ih s' (pos + 1) (if isLeaf then pos + 1 else matched) (hStepInv s b s' isLeaf hs h)
+
+-- ============================================================================
+-- Theorem 7: Unbounded Rank-Scan (`scan_8` + `scan_1`) & `next_word` Loop Proofs
+-- ============================================================================
+
+/--
+  Models the exact `scan_1` loop in `search_amd64.s`:
+    while l < r && ranks[l + 1] < nth { l++ }
+  Parameterized by remaining fuel `rem = r - l` for structural termination.
+-/
+def scan1 (ranks : Nat → Nat) (nth : Nat) : Nat → Nat → Nat
+  | l, 0 => l
+  | l, rem + 1 => if ranks (l + 1) < nth then scan1 ranks nth (l + 1) rem else l
+
+theorem scan1_correct (ranks : Nat → Nat) (nth : Nat) :
+    ∀ rem l, ranks l < nth → nth ≤ ranks (l + rem + 1) →
+      let w := scan1 ranks nth l rem
+      l ≤ w ∧ w ≤ l + rem ∧ ranks w < nth ∧ nth ≤ ranks (w + 1) := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro l hlo hhi
+    simp only [scan1]
+    exact ⟨Nat.le_refl l, by omega, hlo, by simpa using hhi⟩
+  | succ rem ih =>
+    intro l hlo hhi
+    simp only [scan1]
+    by_cases hlt : ranks (l + 1) < nth
+    · simp [hlt]
+      have hhi' : nth ≤ ranks ((l + 1) + rem + 1) := by
+        have heq : (l + 1) + rem + 1 = l + (rem + 1) + 1 := by omega
+        rw [heq]; exact hhi
+      have ⟨h1, h2, h3, h4⟩ := ih (l + 1) hlt hhi'
+      exact ⟨by omega, by omega, h3, h4⟩
+    · simp [hlt, hlo]
+      omega
+
+/--
+  Models the exact `scan_8` coarse stride loop in `search_amd64.s`:
+    while l + 7 < r && ranks[l + 8] < nth { l += 8 }
+  Parameterized by fuel `rem` (any `rem >= r - l`).
+-/
+def scan8 (ranks : Nat → Nat) (nth r : Nat) : Nat → Nat → Nat
+  | l, 0 => l
+  | l, rem + 1 =>
+      if l + 7 < r ∧ ranks (l + 8) < nth then scan8 ranks nth r (l + 8) rem else l
+
+theorem scan8_preserves_inv (ranks : Nat → Nat) (nth r : Nat) :
+    ∀ rem l, l ≤ r → ranks l < nth →
+      let l' := scan8 ranks nth r l rem
+      l ≤ l' ∧ l' ≤ r ∧ ranks l' < nth := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro l hle hlo
+    simp only [scan8]
+    exact ⟨Nat.le_refl l, hle, hlo⟩
+  | succ rem ih =>
+    intro l hle hlo
+    simp only [scan8]
+    by_cases hcond : l + 7 < r ∧ ranks (l + 8) < nth
+    · simp [hcond]
+      have ⟨h1, h2, h3⟩ := ih (l + 8) (by omega) hcond.2
+      exact ⟨by omega, h2, h3⟩
+    · simp [hcond]
+      exact ⟨hle, hlo⟩
+
+/--
+  Combined Unbounded Rank-Scan Theorem (`scan_8` followed by `scan_1`):
+  For ANY arbitrary bucket `[l, r]` (no span cap — covers spans > 100 or arbitrary size!)
+  satisfying `l <= r` and `ranks l < nth <= ranks (r + 1)` (established by Theorem 2),
+  `scan_8` followed by `scan_1` terminates strictly in `[l, r]` at the exact target word
+  with `ranks w < nth <= ranks (w + 1)`.
+-/
+theorem rank_scan_loop_correct (ranks : Nat → Nat) (nth l r fuel : Nat)
+    (hle : l ≤ r) (hlo : ranks l < nth) (hhi : nth ≤ ranks (r + 1)) :
+    let l1 := scan8 ranks nth r l fuel
+    let w  := scan1 ranks nth l1 (r - l1)
+    l ≤ w ∧ w ≤ r ∧ ranks w < nth ∧ nth ≤ ranks (w + 1) := by
+  have ⟨h8_1, h8_2, h8_3⟩ := scan8_preserves_inv ranks nth r fuel l hle hlo
+  dsimp only
+  have hhi' : nth ≤ ranks (scan8 ranks nth r l fuel + (r - scan8 ranks nth r l fuel) + 1) := by
+    have heq : scan8 ranks nth r l fuel + (r - scan8 ranks nth r l fuel) + 1 = r + 1 := by omega
+    rw [heq]; exact hhi
+  have ⟨h1, h2, h3, h4⟩ := scan1_correct ranks nth (r - scan8 ranks nth r l fuel) (scan8 ranks nth r l fuel) h8_3 hhi'
+  exact ⟨by omega, by omega, h3, h4⟩
+
+/--
+  Models the exact `next_word` zero-word skipping loop in `search_amd64.s`:
+    while bits[i] == 0 { i++ }
+  For ANY arbitrary run of consecutive zero words up to a witness non-zero word `k >= i`
+  (guaranteed to exist within `bitmap.bits` by Theorem 1: `u + 2 <= mr`), the loop
+  terminates strictly in `[i, k]` at the FIRST non-zero word `w` (`bits w != 0` and
+  `∀ j, i <= j < w → bits j = 0`).
+-/
+def skipZeroWords (isNonZero : Nat → Bool) : Nat → Nat → Nat
+  | i, 0 => i
+  | i, rem + 1 => if isNonZero i then i else skipZeroWords isNonZero (i + 1) rem
+
+theorem next_word_skip_loop_correct (isNonZero : Nat → Bool) :
+    ∀ rem i, isNonZero (i + rem) = true →
+      let w := skipZeroWords isNonZero i rem
+      i ≤ w ∧ w ≤ i + rem ∧ isNonZero w = true ∧
+      (∀ j, i ≤ j → j < w → isNonZero j = false) := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro i hnz
+    simp only [skipZeroWords]
+    refine ⟨Nat.le_refl i, by omega, by simpa using hnz, ?_⟩
+    intro j hj1 hj2; omega
+  | succ rem ih =>
+    intro i hnz
+    simp only [skipZeroWords]
+    cases hi : isNonZero i
+    · simp
+      have hnz' : isNonZero ((i + 1) + rem) = true := by
+        have heq : (i + 1) + rem = i + (rem + 1) := by omega
+        rw [heq]; exact hnz
+      have ⟨h1, h2, h3, h4⟩ := ih (i + 1) hnz'
+      refine ⟨by omega, by omega, h3, ?_⟩
+      intro j hj1 hj2
+      by_cases hjeq : j = i
+      · rw [hjeq]; exact hi
+      · exact h4 j (by omega) hj2
+    · simp [hi]
+      intro j hj1 hj2; omega
 
 end SutrieProofs
