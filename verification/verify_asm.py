@@ -3,7 +3,7 @@
 Formal SMT Verification Suite for sutrie's x86-64 Plan 9 Assembly (search_amd64.s).
 
 This verifier directly parses search_amd64.go and search_amd64.s (eliminating
-manual transcription gaps) and uses the Z3 SMT solver (QF_BV / AUFBV) to prove
+manual transcription gaps) and uses the Z3 SMT solver (QF_BV) to prove
 mathematical correctness, memory safety, ABI0 compliance, ISA tier purity, and
 VZEROUPPER discipline across all 11 assembly functions.
 

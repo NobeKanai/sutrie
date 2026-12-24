@@ -2,12 +2,9 @@
 
 package sutrie
 
-// Architecture hooks for non-amd64 targets (including arm64, riscv64, wasm).
-//
-// Future architecture-specific SIMD backends (for example, an ARM64 / Apple
-// Silicon NEON implementation) can plug in cleanly by adding search_arm64.go
-// + search_arm64.s implementing these four functions and updating this file's
-// build tag to "//go:build !amd64 && !arm64".
+// Architecture hooks for non-amd64 targets (scalar fallbacks).
+// Additional architecture backends (e.g. arm64 NEON) can implement these four
+// functions in search_<arch>.go and exclude themselves from this build tag.
 
 func indexByteArch(nodes string, l, r int32, b byte) int32 {
 	return indexByteScalar(nodes, l, r, b)

@@ -551,7 +551,7 @@ sfs_notfound:
 
 // func searchFusedNoBMI2Asm(nodes *byte, bits *uint64, ranks *int32, sl *int32, firstChild, afterLastChild int32, sPtr *byte, sLen int, precompPtr *byte) (outNode, outFirst, outAfter int32)
 // Tier C (baseline amd64 v1 — SSE2 + Broadword select64, ZERO BMI1/BMI2/AVX2).
-// Used on AMD Zen 1/2 (slow microcoded PDEP) and pre-Haswell Intel CPUs.
+// Used on AMD Zen 1/2, Hygon Dhyana (slow microcoded PDEP), and pre-Haswell CPUs.
 TEXT ·searchFusedNoBMI2Asm(SB), NOSPLIT, $0-76
 	MOVQ nodes+0(FP), R8
 	MOVQ bits+8(FP), R9

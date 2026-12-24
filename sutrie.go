@@ -1,3 +1,5 @@
+// Package sutrie implements an immutable, succinct LOUDS byte trie for
+// memory-efficient exact and longest-prefix lookups.
 package sutrie
 
 import (
@@ -18,13 +20,13 @@ import (
 // serialization unchanged.
 const nodesPaddingBytes = 32
 
-// rootTableMinNodes and rootTableMinDegree gate allocation of the 4 KB root
-// fast-dispatch table so tiny tries pay zero extra memory overhead.
-// maxTrieNodes caps the maximum number of nodes so that 2*maxTrieNodes and the
-// maximum bitmap word count ((2*maxTrieNodes)>>6 + 1) * 64 stay strictly below
-// math.MaxInt32, preventing signed int32 overflow in bitset ranks, mr, and l<<6.
+// maxTrieNodes caps the node count so 2*maxTrieNodes and the maximum bitmap
+// word count ((2*maxTrieNodes)>>6 + 1) * 64 stay strictly below math.MaxInt32,
+// preventing signed int32 overflow in bitset ranks, mr, and l<<6.
 const maxTrieNodes = math.MaxInt32/2 - 32
 
+// rootTableMinNodes and rootTableMinDegree gate allocation of the 4 KiB root
+// fast-dispatch table so small tries pay no extra memory overhead.
 const (
 	rootTableMinNodes  = 256
 	rootTableMinDegree = 8
@@ -59,20 +61,18 @@ type Node struct {
 	leaf           bool
 }
 
-// BuildSuccinctTrie constructs an immutable, succinct prefix tree/trie data structure.
-//
-// BuildSuccinctTrie sorts dict in place before constructing the trie. Pass a copy
-// when the caller needs to preserve the original order. Use
-// BuildSuccinctTrieSorted when dict is already sorted and should not be sorted again.
+// BuildSuccinctTrie sorts dict in place (byte-lexicographic order) and returns
+// an immutable succinct trie. Pass a copy if dict's order must be preserved, or
+// use BuildSuccinctTrieSorted when dict is already sorted.
 func BuildSuccinctTrie(dict []string) *SuccinctTrie {
 	slices.Sort(dict)
 	return BuildSuccinctTrieSorted(dict)
 }
 
-// BuildSuccinctTrieSorted constructs an immutable, succinct prefix tree/trie data
-// structure from dict. dict must be sorted in ascending lexicographic order using
-// the same ordering as sort.Strings. The input slice is read but not reordered.
-// You can traverse the tree from root node, but you cannot modify it.
+// BuildSuccinctTrieSorted constructs an immutable succinct trie from dict
+// without modifying the slice. dict must be sorted in ascending byte order
+// (matching slices.Sort); unsorted input produces an invalid trie. Duplicate
+// entries are deduplicated and empty strings are supported.
 func BuildSuccinctTrieSorted(dict []string) *SuccinctTrie {
 	ret := &SuccinctTrie{}
 	if len(dict) == 0 {
@@ -325,7 +325,8 @@ func (n Node) Leaf() bool {
 	return n.leaf
 }
 
-// Children returns the sorted edge bytes for n's immediate child nodes.
+// Children returns the sorted edge bytes for n's immediate children.
+// n must be a valid node (n.Exists() == true).
 func (n Node) Children() string {
 	return n.trie.nodes[n.firstChild:n.afterLastChild]
 }
@@ -360,8 +361,9 @@ func (n Node) Next(b byte) Node {
 	return n.next(n.trie.indexByte(n.firstChild, n.afterLastChild, b))
 }
 
-// Search follows every byte in s and returns the final node. The returned node
-// may be invalid when s is not present in the trie.
+// Search follows every byte in s from n and returns the final node.
+// Returns n unchanged when s is empty, or an invalid Node (Exists() == false)
+// when no path matches s.
 func (n Node) Search(s string) Node {
 	if !n.Exists() || len(s) == 0 {
 		return n
@@ -515,10 +517,10 @@ func searchPrefixScalar(t *SuccinctTrie, fc, ac int32, key string) int {
 	return matched
 }
 
-// SearchPrefix returns the length of the longest stored entry that is a prefix
-// of key. It returns len(key) for a full match and zero when no stored entry is
-// a prefix. For example, an entry "xx.yy" returns 5 for "xx.yy" and
-// "xx.yy.zz", but returns 0 for "xx" and "bb".
+// SearchPrefix returns the length of the longest stored entry reachable from
+// cur that is a prefix of key (0 if none matches or key is empty).
+// For example, with entry "xx.yy" at the root, SearchPrefix returns 5 for
+// "xx.yy" and "xx.yy.zz", and 0 for "xx" or "bb".
 func (cur Node) SearchPrefix(key string) (matchedLength int) {
 	if !cur.Exists() || len(key) == 0 {
 		return 0
@@ -578,7 +580,8 @@ func (v *SuccinctTrie) Marshal(writer io.Writer) error {
 	return enc.Encode(w)
 }
 
-// Unmarshal replaces v with a trie decoded from reader.
+// Unmarshal decodes a trie written by Marshal, validating LOUDS invariants
+// before replacing v. If decoding or validation fails, v is left unchanged.
 func (v *SuccinctTrie) Unmarshal(reader io.Reader) error {
 	w := wrapSuccinctTrie{}
 
@@ -787,9 +790,8 @@ func init() {
 	}
 }
 
-// nthSet returns the 0-indexed bit position of the n-th set bit in v (0-indexed).
-// Uses Vigna's branchless broadword (SWAR) byte-prefix sum followed by a single
-// lookup into precomp, making it fast and portable across amd64, arm64, and others.
+// nthSet returns the 0-indexed bit position of the n-th set bit in v (0-indexed)
+// using Vigna's branchless broadword byte-prefix sum and precomp lookup.
 func nthSet(v uint64, n uint8) uint8 {
 	s := v - ((v & 0xaaaaaaaaaaaaaaaa) >> 1)
 	s = (s & 0x3333333333333333) + ((s >> 2) & 0x3333333333333333)

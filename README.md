@@ -1,136 +1,92 @@
 # sutrie
 
-`sutrie` is an immutable, memory-efficient byte trie for read-heavy workloads. It stores the tree topology as succinct bitsets and keeps child edges in sorted order, which makes prefix traversal predictable without allocating per-node maps.
+`sutrie` is an immutable, succinct LOUDS byte trie in Go with zero external dependencies. It packs tree topology into flat bitsets and sorted edge bytes—using less RAM than the raw input strings with almost no heap objects for GC—while delivering fast, zero-allocation exact and longest-prefix lookups.
 
-The package is a good fit for large, mostly-static dictionaries such as reversed domain names, routing prefixes, protocol keywords, and content filters. It is intentionally a lookup structure: there are no insertion or deletion operations after construction.
+Ideal for large, mostly-static dictionaries: reversed domain lists, routing prefixes, protocol keywords, and content filters. There are no mutations after construction; read-only traversal is concurrency-safe without locking.
 
-## Requirements
+On `amd64`, lookups dispatch at init across three assembly tiers (Hybrid AVX2+BMI2, SSE2+BMI2, and baseline SSE2+Broadword with automatic AMD Zen 1/2 & Hygon slow-`PDEP` fallback), formally verified with Z3 SMT and Lean 4 (see [`verification/`](verification/README.md)). Other architectures (`arm64`, etc.) use a portable branchless broadword scalar backend.
 
-- Go 1.26.5 or newer
+## Install
 
-Install the module with:
+Requires **Go 1.21+**.
 
 ```bash
 go get github.com/nobekanai/sutrie@latest
 ```
 
-## Build a trie
+## Usage
 
 ```go
-package main
+keys := []string{"hat", "is", "it", "a"}
+root := sutrie.BuildSuccinctTrie(keys).Root()
 
-import (
-	"fmt"
-
-	"github.com/nobekanai/sutrie"
-)
-
-func main() {
-	keys := []string{"hat", "is", "it", "a"}
-	root := sutrie.BuildSuccinctTrie(keys).Root()
-
-	fmt.Println(root.Search("hat").Leaf()) // true
-	fmt.Println(root.Search("ha").Leaf())  // false
-	fmt.Println(root.SearchPrefix("hatt")) // 3
-}
+root.Search("hat").Leaf()    // true
+root.Search("ha").Exists()   // true (internal prefix, Leaf() == false)
+root.Search("miss").Exists() // false
+root.SearchPrefix("hatt")    // 3 ("hat")
+root.Children()              // "ahi"
 ```
 
-`Search` returns a node for the complete byte string. Check both `Exists` and `Leaf` when a lookup may be absent or may end at an internal prefix. `SearchPrefix` returns the length of the longest stored entry that is a prefix of the key, or zero when no stored entry matches. The returned node is a value handle into the immutable trie and is safe to copy for concurrent read-only use.
-
-## Construction contracts
-
-`BuildSuccinctTrie(dict)` sorts `dict` in place using `sort.Strings` and then builds the trie. This is the convenient entry point when the input order is not important:
-
-```go
-input := []string{"z", "a", "m"}
-trie := sutrie.BuildSuccinctTrie(input)
-// input is now []string{"a", "m", "z"}.
-_ = trie
-```
-
-`BuildSuccinctTrieSorted(dict)` is the lower-overhead entry point for callers that already maintain sorted input. The slice must be in ascending lexicographic order according to `sort.Strings`; the function does not validate or reorder it. Passing unsorted input violates the function contract and can produce an invalid trie.
-
-The trie operates on bytes, so strings are traversed as their UTF-8 byte representation rather than as Unicode code points.
-
-## Traversal
-
-```go
-root := sutrie.BuildSuccinctTrie([]string{"car", "cat", "dog"}).Root()
-
-fmt.Println(root.Children())              // "cd"
-fmt.Println(root.Search("car").Leaf())   // true
-fmt.Println(root.Search("ca").Exists())  // true, but it is not a leaf
-fmt.Println(root.Search("missing").Exists()) // false
-```
-
-`Children` returns the sorted edge bytes for the current node. `Next` follows one edge and may return an invalid node; call `Exists` before traversing a result supplied by an optional path.
-
-## Reversed domain matching
-
-Reversing domain names turns suffix matching into a normal trie lookup. The following pattern stores reversed rules and walks labels from right to left:
-
-```go
-func reverse(s string) string {
-	b := []byte(s)
-	for left, right := 0, len(b)-1; left < right; left, right = left+1, right-1 {
-		b[left], b[right] = b[right], b[left]
-	}
-	return string(b)
-}
-
-rules := []string{
-	reverse("*.example.com"),
-	reverse("google.*"),
-}
-trie := sutrie.BuildSuccinctTrie(rules)
-```
-
-Applications can then traverse `trie.Root()` one reversed label at a time and apply their wildcard policy. Keeping the policy outside `sutrie` makes the core structure useful for non-domain keys as well.
+- **Construction**: `BuildSuccinctTrie(dict)` sorts `dict` in place (`slices.Sort`, ascending byte order); `BuildSuccinctTrieSorted(dict)` reads pre-sorted input without modifying or validating it. Duplicate keys are deduplicated, empty strings are supported, and strings are indexed as raw UTF-8 bytes (up to `math.MaxInt32/2 - 32` nodes).
+- **Traversal**: `Node` is a lightweight value handle safe to copy across goroutines. Check `Exists()` before calling `Children()` or continuing from an optional `Next(b)`/`Search(s)`. `SearchPrefix(key)` returns the byte length of the longest stored entry under the node that prefixes `key` (`0` if none).
+- **Suffix / Domain Matching**: Reverse keys byte-for-byte before building (e.g., `"example.com"` → `"moc.elpmaxe"`) to turn suffix matching into standard prefix traversal.
 
 ## Serialization
 
-`Marshal(io.Writer)` and `Unmarshal(io.Reader)` use Go's `encoding/gob` format:
+`Marshal(io.Writer)` and `Unmarshal(io.Reader)` use `encoding/gob`. `Unmarshal` validates LOUDS structural invariants before replacing the receiver (leaving it untouched on error):
 
 ```go
 var buf bytes.Buffer
 if err := trie.Marshal(&buf); err != nil {
-	panic(err)
+	return err
 }
 
 var restored sutrie.SuccinctTrie
 if err := restored.Unmarshal(&buf); err != nil {
-	panic(err)
+	return err
 }
 ```
 
-Treat serialized data as an application-level artifact. Validate its source and handle `Unmarshal` errors before serving lookups.
-
 ## Benchmarks
 
-Run the deterministic unit tests and benchmarks with a temporary writable build cache when the default cache is unavailable:
+Comparative benchmarks live in the isolated [`bench/`](bench/) module so the root package stays dependency-free. They load the first 100,000 unique reversed domains from [1Hosts Xtra `domains.txt`](https://raw.githubusercontent.com/badmojr/1Hosts/refs/heads/master/Xtra/domains.txt) (place at repo root or set `SUTRIE_BENCH_DOMAINS`):
 
 ```bash
 go test ./...
-go test -run '^$' -bench . -benchmem -count=5
+go test -C bench -run '^$' -bench BenchmarkMemoryFootprint -benchtime=1x
+go test -C bench -run '^$' -bench 'Benchmark(Build|Search|Marshal)' -benchmem -count=5
 ```
 
-Benchmarks read the first 100,000 non-comment entries from `domains.txt`, reverse each domain, and use the same corpus for every implementation. The comparison trie is [`github.com/derekparker/trie`](https://github.com/derekparker/trie) at `v0.0.0-20230829180723-39f4de51ef7d`; the map row is a hash-table baseline, not a prefix data structure. Setup and fixture parsing are excluded from timed lookup sections.
+Medians of 5 runs on Linux `amd64` (Intel Core i5-13500, Go 1.26.12; `[]byte`-keyed libraries use pre-converted queries outside timed loops):
 
-Reference output from Go 1.26.5 on an AMD Ryzen 3 5425U (Linux, `-benchtime=100ms -count=1`):
+### Memory Footprint & Build (100,000 reversed domains)
 
-| Operation | Implementation | Time | Memory | Allocs |
-| --- | --- | ---: | ---: | ---: |
-| Build, unsorted input | sutrie | 51.0 ms/op | 7.9 MB/op | 77/op |
-| Build, sorted input | sutrie | 19.9 ms/op | 6.3 MB/op | 76/op |
-| Build | derekparker/trie | 513.5 ms/op | 211.0 MB/op | 2,231,442/op |
-| Exact lookup, mixed hits/misses | sutrie | 514.1 ns/op | 0 B/op | 0/op |
-| Exact lookup, mixed hits/misses | derekparker/trie | 598.3 ns/op | 49 B/op | 0/op |
-| Exact lookup, mixed hits/misses | map[string]struct{} | 34.1 ns/op | 0 B/op | 0/op |
+| Implementation | Retained Heap | B/key | Heap Objects | Build Time | Build Allocs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **`sutrie` (sorted)** | **1.00 MiB** | **10.5** | **8** | **5.08 ms** | **7** (1.00 MiB) |
+| **`sutrie` (unsorted)** | **1.00 MiB** | **10.5** | **8** | **20.3 ms** | **7** (1.00 MiB) |
+| `dartsclone` (Double-Array, sorted) | 3.29 MiB | 34.5 | 19 | 1,288 ms | 5,982,873 (1.65 GiB) |
+| *Raw `[]string` input (reference)* | *3.96 MiB* | *41.5* | *96,604* | — | — |
+| `map[string]struct{}` | 5.78 MiB | 60.6 | 96,878 | 3.35 ms | 257 (3.33 MiB) |
+| `plar/go-adaptive-radix-tree` | 12.48 MiB | 130.8 | 377,825 | 35.9 ms | 392,946 (13.0 MiB) |
+| `armon/go-radix` | 13.98 MiB | 146.6 | 366,347 | 32.1 ms | 460,772 (16.5 MiB) |
+| `hashicorp/go-immutable-radix` | 42.54 MiB | 446.0 | 615,843 | 100.8 ms | 897,737 (60.8 MiB) |
+| `derekparker/trie` | 191.1 MiB | 2,004 | 2,205,926 | 201.3 ms | 2,123,052 (191.2 MiB) |
 
-These numbers are a positioning reference, not a promise: CPU, Go release, corpus, and benchmark duration materially affect results. The useful trade-off is that `sutrie` provides compact immutable storage and prefix traversal, while a map is faster for exact membership and does not answer prefix queries. Use `BuildSuccinctTrieSorted` when sorting can be done once upstream; the construction benchmark shows the resulting savings.
+Serialized `sutrie` (`gob`) size: **0.83 MiB** (**8.7 B/key**), `Marshal` **0.54 ms**, `Unmarshal` **0.70 ms**.
 
-The `domains.txt` fixture is sourced from [1Hosts Xtra domains.txt](https://raw.githubusercontent.com/badmojr/1Hosts/refs/heads/master/Xtra/domains.txt). It is over 20 MB and is kept as an external input rather than embedded in the package; refresh it from the source when updating benchmark data.
+### Query Latency (10,000+ pseudo-random queries, 0 allocs/op except noted)
 
-## License
+| Implementation | Exact Hit | Exact Miss | Exact Mixed | Longest Prefix | Parallel Mixed (20T) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **`sutrie`** | **318 ns** | **152 ns** | **225 ns** | **201 ns** | **16.6 ns** |
+| `dartsclone` | 74.1 ns | 51.9 ns | 56.4 ns | 100 ns* | 5.05 ns |
+| `plar/go-adaptive-radix-tree` | 421 ns | 158 ns | 214 ns | — | 19.9 ns |
+| `armon/go-radix` | 447 ns | 229 ns | 273 ns | 254 ns | 25.6 ns |
+| `hashicorp/go-immutable-radix` | 685 ns | 218 ns | 276 ns | 249 ns | 26.5 ns |
+| `derekparker/trie` | 1,405 ns† | 570 ns† | 747 ns† | — | 79.0 ns† |
+| `map[string]struct{}` *(no prefix)* | 16.8 ns | 23.2 ns | 20.4 ns | — | 2.98 ns |
 
-See [LICENSE](LICENSE).
+*\* `dartsclone` `CommonPrefixSearchCallback` allocates 24 B (2 allocs/op); † `derekparker/trie` allocates 18–25 B/op.*
+
+**Positioning**: `sutrie` uses **3.3x less RAM than a Double-Array Trie** (with **253x faster, 1,645x lighter builds**), **5.8x less RAM than `map[string]struct{}`**, and **12–190x less RAM than pointer-based radix/ART/map tries** while outperforming all pointer-based tries on exact hits, longest-prefix search, and parallel reads. Choose `map` if you only need exact membership and have RAM to spare, or `dartsclone` if build time is offline/unconstrained and 3.3x more RAM is acceptable for maximum static lookup speed.
