@@ -41,7 +41,7 @@ Directly parses [`search_arm64.go`](../search_arm64.go) and [`search_arm64.s`](.
 
 ### 2. Layer 2 — Lean 4 Unbounded Mathematical Proofs ([`SutrieProofs.lean`](SutrieProofs.lean))
 
-Zero `sorry`, zero external dependencies, standard core axioms only. Closes unbounded structural and inductive obligations across 7 theorem groups (Theorems 1, 4, 5, 6, and `next_word_skip_loop_correct` in Theorem 7 apply identically to both `amd64` and `arm64`):
+Zero `sorry`, zero external dependencies, standard core axioms only. Closes unbounded structural and inductive obligations across 8 theorem groups:
 
 1. `louds_memory_safety_certificate` — `Unmarshal`'s O(1) certificate (`mr >= M+1`, `select1(1) >= 1`, `select1(M+1) <= 2*M`) guarantees in-bounds `selectPair` and child ranges `[1..M]` for all `u < M`.
 2. `sl32_bucket_containment` — target word of `select1(nth)` always lies in `[sl32[nth>>5], sl32[nth>>5 + 1]]` (`amd64`).
@@ -49,7 +49,8 @@ Zero `sorry`, zero external dependencies, standard core axioms only. Closes unbo
 4. `broadword_composition_eq_select1` — composes Stages 1–3 (byte popcount, prefix sums, byte selection + `precomp`) into exact 64-bit `select1(w, r)` (shared by `amd64` Tier-C Broadword and `arm64` `VCNT`+`64-CLZ`).
 5. `root_fast_dispatch_uniqueness` — `firstChild == 1` uniquely identifies root (`u = 0`) when `rootDeg >= 1`.
 6. `fused_search_induction` & `fused_prefix_induction` — lifts single-step equivalence to arbitrary query lengths.
-7. `rank_scan_loop_correct` & `next_word_skip_loop_correct` — unbounded correctness of `scan_8 + scan_1` (`amd64`) and `next_word` for any run of zero words.
+7. `rank_scan_loop_correct` & `next_word_skip_loop_correct` — unbounded correctness of `scan_8 + scan_1` and word-aligned `next_word` for any run of zero words (`amd64`).
+8. `sel16_entry_invariant`, `sel16_advance_loop_correct`, & `sel16_unaligned_next_word_correct` — unbounded packing bounds (`remBias < 8`, initial `rem <= 22`), unbounded `advance` loop termination with strict in-bounds unaligned 8-byte loads against the `+1` trailing zero word and exact global `select1(w, nth - 1)`, and unbounded unaligned `next_word` zero-window skipping returning exact global `select1(w, nth)` (`arm64`).
 
 ## Trusted Computing Base
 

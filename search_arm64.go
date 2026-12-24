@@ -14,6 +14,15 @@ func selectPairSel16Asm(bits *uint64, sel16 *int32, nth int32, precompPtr *byte)
 func searchFusedNEONAsm(nodes *byte, bits *uint64, sel16 *int32, firstChild, afterLastChild int32, sPtr *byte, sLen int, precompPtr *byte) (outNode, outFirst, outAfter int32)
 func searchPrefixFusedNEONAsm(nodes *byte, bits *uint64, sel16 *int32, leaves *uint64, leavesLen int, firstChild, afterLastChild int32, sPtr *byte, sLen int, precompPtr *byte) int
 
+// bitsetIndex stores the zero-ranks packed sel16 directory on arm64.
+type bitsetIndex struct {
+	sel16 []int32
+}
+
+func (b *bitset) clearIndex() {
+	b.sel16 = nil
+}
+
 // initSelectIndex builds the zero-ranks packed sel16 directory for ARM64:
 // each entry sel16[t] = (byteOff << 3) | remBias stores the byte offset of the
 // (16*t + 1)-th set bit in b.bits together with the 3-bit count of set bits
@@ -21,8 +30,6 @@ func searchPrefixFusedNEONAsm(nodes *byte, bits *uint64, sel16 *int32, leaves *u
 // uint64 word in b.bits's spare capacity (outside len(b.bits)) so unaligned
 // 64-bit loads at any valid byteOff stay in bounds with zero phantom set bits.
 func (b *bitset) initSelectIndex() {
-	b.ranks = nil
-	b.sl = nil
 	if len(b.bits) == 0 {
 		b.sel16 = nil
 		b.mr = 0
@@ -99,7 +106,7 @@ func loadUnalignedU64(words []uint64, byteOff int) uint64 {
 	return w >> sh
 }
 
-func (b *bitset) selectsScalar(nth int32) int32 {
+func (b *bitset) selects(nth int32) int32 {
 	if b.mr < nth || nth <= 0 {
 		return -1
 	}
@@ -118,9 +125,9 @@ func (b *bitset) selectsScalar(nth int32) int32 {
 	}
 }
 
-func (b *bitset) selectPairScalarArch(nth int32) (int32, int32) {
+func (b *bitset) selectPairScalar(nth int32) (int32, int32) {
 	if nth <= 0 || nth >= b.mr {
-		return b.selectsScalar(nth), -1
+		return b.selects(nth), -1
 	}
 	m := nth - 1
 	entry := b.sel16[m>>4]
@@ -169,7 +176,7 @@ func indexByteArch(nodes string, l, r int32, b byte) int32 {
 
 func selectPairArch(b *bitset, nth int32) (int32, int32) {
 	if cap(b.bits) <= len(b.bits) {
-		return b.selectPairScalarArch(nth)
+		return b.selectPairScalar(nth)
 	}
 	return selectPairSel16Asm(&b.bits[0], &b.sel16[0], nth, &precomp[0])
 }

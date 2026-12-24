@@ -4,18 +4,6 @@ package sutrie
 
 // Architecture hooks for targets without a dedicated assembly backend.
 
-func (b *bitset) initSelectIndex() {
-	b.initRankSelectIndex()
-}
-
-func (b *bitset) selectsScalar(nth int32) int32 {
-	return b.selectsRankScalar(nth)
-}
-
-func (b *bitset) selectPairScalarArch(nth int32) (int32, int32) {
-	return b.selectPairRankScalar(nth)
-}
-
 func indexByteArch(nodes string, l, r int32, b byte) int32 {
 	return indexByteScalar(nodes, l, r, b)
 }

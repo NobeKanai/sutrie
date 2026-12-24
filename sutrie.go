@@ -15,9 +15,8 @@ import (
 
 // nodesPaddingBytes is the trailing zero padding kept on the backing buffer of
 // SuccinctTrie.nodes (outside len(nodes)). 32 bytes safely accommodates
-// unaligned 16-byte (SSE2, ARM64 NEON) and 32-byte (AVX2, 2x16-byte NEON) SIMD
-// loads without tail bounds branches, while keeping len(nodes) and gob
-// serialization unchanged.
+// unaligned 16-byte (SSE2, ARM64 NEON) and 32-byte (AVX2) SIMD loads without
+// tail bounds branches, while keeping len(nodes) and gob serialization unchanged.
 const nodesPaddingBytes = 32
 
 // maxTrieNodes caps the node count so 2*maxTrieNodes and the maximum bitmap
@@ -667,11 +666,9 @@ func trimTrailingZeroWords(words []uint64) []uint64 {
 }
 
 type bitset struct {
-	bits  []uint64
-	ranks []int32
-	sl    []int32
-	sel16 []int32 // populated on arm64 (instead of ranks+sl) for zero-ranks direct select
-	mr    int32
+	bits []uint64
+	mr   int32
+	bitsetIndex
 }
 
 func (b *bitset) setBit(pos int, value bool) {
@@ -684,9 +681,7 @@ func (b *bitset) setBit(pos int, value bool) {
 		b.bits[pos>>6] &^= uint64(1) << (pos & 63)
 	}
 
-	b.ranks = nil
-	b.sl = nil
-	b.sel16 = nil
+	b.clearIndex()
 }
 
 func (b *bitset) getBit(pos int32) bool {
@@ -704,91 +699,11 @@ func (b *bitset) init() {
 	b.initSelectIndex()
 }
 
-func (b *bitset) initRankSelectIndex() {
-	b.sel16 = nil
-	b.ranks = make([]int32, len(b.bits)+1)
-	if len(b.bits) == 0 {
-		b.sl = []int32{0, 0}
-		b.mr = 0
-		return
-	}
-
-	for i := 0; i < len(b.bits); i++ {
-		b.ranks[i+1] = b.ranks[i] + int32(bits.OnesCount64(b.bits[i]))
-	}
-	b.mr = b.ranks[len(b.bits)]
-
-	// Sample every 32 set bits (nth >> 5), matching the natural ~50% density
-	// (32 ones per 64-bit word) of a LOUDS bitmap.
-	sl := make([]int32, b.mr>>5+2)
-	var t int32 = 1
-	for i := 0; i < len(b.bits); i++ {
-		for b.ranks[i+1]>>5 >= t {
-			sl[t] = int32(i)
-			t++
-		}
-	}
-	sl[t] = int32(len(b.bits)) - 1
-	b.sl = sl[:t+1]
-}
-
-func (b *bitset) selects(nth int32) int32 {
-	return b.selectsScalar(nth)
-}
-
-func (b *bitset) selectsRankScalar(nth int32) int32 {
-	if b.mr < nth || nth <= 0 {
-		return -1
-	}
-
-	l, r := b.sl[nth>>5], b.sl[nth>>5+1]
-	ranks := b.ranks
-	for ; l+15 < r && ranks[l+16] < nth; l += 16 {
-	}
-	for ; l < r && ranks[l+1] < nth; l++ {
-	}
-
-	return l<<6 + int32(nthSet(b.bits[l], uint8(nth-ranks[l]-1)))
-}
-
 func (b *bitset) selectPair(nth int32) (int32, int32) {
 	if nth <= 0 || nth >= b.mr {
 		return b.selects(nth), -1
 	}
 	return selectPairArch(b, nth)
-}
-
-func (b *bitset) selectPairScalar(nth int32) (int32, int32) {
-	return b.selectPairScalarArch(nth)
-}
-
-func (b *bitset) selectPairRankScalar(nth int32) (int32, int32) {
-	if nth <= 0 || nth >= b.mr {
-		return b.selectsRankScalar(nth), -1
-	}
-
-	l, r := b.sl[nth>>5], b.sl[nth>>5+1]
-	ranks := b.ranks
-	for ; l+15 < r && ranks[l+16] < nth; l += 16 {
-	}
-	for ; l < r && ranks[l+1] < nth; l++ {
-	}
-
-	word := b.bits[l]
-	bit1 := int32(nthSet(word, uint8(nth-ranks[l]-1)))
-	p1 := l<<6 + bit1
-
-	// Over 93% of consecutive LOUDS 1-bits lie in the same 64-bit word.
-	rest := (word >> 1) >> uint(bit1)
-	if rest != 0 {
-		return p1, p1 + 1 + int32(bits.TrailingZeros64(rest))
-	}
-	for {
-		l++
-		if w := b.bits[l]; w != 0 {
-			return p1, l<<6 + int32(bits.TrailingZeros64(w))
-		}
-	}
 }
 
 // precomp maps (rank<<8 | byteVal) to the 0-indexed position of the rank-th

@@ -10,7 +10,7 @@ import (
 
 // TestARM64NEONEquivalence verifies bit-for-bit agreement between the ARM64
 // NEON + packed sel16 assembly kernels, the pure-Go sel16 scalar path, and an
-// independent rank+sl32 reference across full 256-fanout nodes, boundary
+// independent bit-scan reference across full 256-fanout nodes, boundary
 // degrees (1, 2, 7, 8, 9, 15, 16, 17, 32, 33, 64, 128, 256), multi-word zero
 // runs, long keys (> 300 bytes), empty leaves, and Marshal/Unmarshal round-trips.
 func TestARM64NEONEquivalence(t *testing.T) {
@@ -40,25 +40,31 @@ func TestARM64NEONEquivalence(t *testing.T) {
 
 	trie := BuildSuccinctTrie(append([]string(nil), keys...))
 
-	// Build an independent rank+sl32 reference over the exact same bitmap words.
-	refBS := bitset{bits: append([]uint64(nil), trie.bitmap.bits...)}
-	refBS.initRankSelectIndex()
-	if trie.bitmap.mr != refBS.mr {
-		t.Fatalf("bitmap.mr = %d, want %d", trie.bitmap.mr, refBS.mr)
+	// Build an independent bit-position table by direct bit-by-bit scan.
+	refOnes := make([]int32, 0, trie.bitmap.mr)
+	for wi, w := range trie.bitmap.bits {
+		for bit := 0; bit < 64; bit++ {
+			if w&(uint64(1)<<uint(bit)) != 0 {
+				refOnes = append(refOnes, int32(wi<<6+bit))
+			}
+		}
+	}
+	if trie.bitmap.mr != int32(len(refOnes)) {
+		t.Fatalf("bitmap.mr = %d, want %d", trie.bitmap.mr, len(refOnes))
 	}
 
-	// Exhaustively verify selects, selectPairScalarArch, and selectPairSel16Asm
-	// against the independent rank+sl32 reference for EVERY bit rank in [1..mr].
-	for nth := int32(1); nth <= refBS.mr; nth++ {
-		want1 := refBS.selectsRankScalar(nth)
+	// Exhaustively verify selects, selectPairScalar, and selectPairSel16Asm
+	// against the bit-scan reference for EVERY bit rank in [1..mr].
+	for i, want1 := range refOnes {
+		nth := int32(i + 1)
 		if got1 := trie.bitmap.selects(nth); got1 != want1 {
 			t.Fatalf("selects(%d) = %d, want %d", nth, got1, want1)
 		}
-		if nth < refBS.mr {
-			wp1, wp2 := refBS.selectPairRankScalar(nth)
-			sp1, sp2 := trie.bitmap.selectPairScalarArch(nth)
+		if i+1 < len(refOnes) {
+			wp1, wp2 := want1, refOnes[i+1]
+			sp1, sp2 := trie.bitmap.selectPairScalar(nth)
 			if sp1 != wp1 || sp2 != wp2 {
-				t.Fatalf("selectPairScalarArch(%d) = (%d,%d), want (%d,%d)", nth, sp1, sp2, wp1, wp2)
+				t.Fatalf("selectPairScalar(%d) = (%d,%d), want (%d,%d)", nth, sp1, sp2, wp1, wp2)
 			}
 			ap1, ap2 := selectPairArch(&trie.bitmap, nth)
 			if ap1 != wp1 || ap2 != wp2 {
