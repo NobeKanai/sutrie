@@ -165,9 +165,11 @@ func BuildSuccinctTrieSorted(dict []string) *SuccinctTrie {
 		bitOff += int(cnt[d]) + nextCnt
 	}
 
-	// Allocate exact final buffers once (with trailing zero padding for SIMD).
+	// Allocate exact final buffers once (with trailing zero padding for SIMD
+	// and +1 spare uint64 capacity on bitmap.bits for unaligned 64-bit loads).
 	nodesBuf := make([]byte, totalNodes+nodesPaddingBytes)
-	bmBits := make([]uint64, (bitOff+64)>>6)
+	bmWords := (bitOff + 64) >> 6
+	bmBits := make([]uint64, bmWords, bmWords+1)
 	lvBits := make([]uint64, (totalNodes+63)>>6)
 	if hasEmpty {
 		lvBits[0] = 1
@@ -668,6 +670,7 @@ type bitset struct {
 	bits  []uint64
 	ranks []int32
 	sl    []int32
+	sel16 []int32 // populated on arm64 (instead of ranks+sl) for zero-ranks direct select
 	mr    int32
 }
 
@@ -682,6 +685,8 @@ func (b *bitset) setBit(pos int, value bool) {
 	}
 
 	b.ranks = nil
+	b.sl = nil
+	b.sel16 = nil
 }
 
 func (b *bitset) getBit(pos int32) bool {
@@ -696,7 +701,11 @@ func (b *bitset) init() {
 	for i := len(b.bits) - 1; i >= 0 && b.bits[i] == 0; i-- {
 		b.bits = b.bits[:i]
 	}
+	b.initSelectIndex()
+}
 
+func (b *bitset) initRankSelectIndex() {
+	b.sel16 = nil
 	b.ranks = make([]int32, len(b.bits)+1)
 	if len(b.bits) == 0 {
 		b.sl = []int32{0, 0}
@@ -710,7 +719,7 @@ func (b *bitset) init() {
 	b.mr = b.ranks[len(b.bits)]
 
 	// Sample every 32 set bits (nth >> 5), matching the natural ~50% density
-	// (32 ones per 64-bit word) of a LOUDS bitmap across all architectures.
+	// (32 ones per 64-bit word) of a LOUDS bitmap.
 	sl := make([]int32, b.mr>>5+2)
 	var t int32 = 1
 	for i := 0; i < len(b.bits); i++ {
@@ -724,6 +733,10 @@ func (b *bitset) init() {
 }
 
 func (b *bitset) selects(nth int32) int32 {
+	return b.selectsScalar(nth)
+}
+
+func (b *bitset) selectsRankScalar(nth int32) int32 {
 	if b.mr < nth || nth <= 0 {
 		return -1
 	}
@@ -746,8 +759,12 @@ func (b *bitset) selectPair(nth int32) (int32, int32) {
 }
 
 func (b *bitset) selectPairScalar(nth int32) (int32, int32) {
+	return b.selectPairScalarArch(nth)
+}
+
+func (b *bitset) selectPairRankScalar(nth int32) (int32, int32) {
 	if nth <= 0 || nth >= b.mr {
-		return b.selects(nth), -1
+		return b.selectsRankScalar(nth), -1
 	}
 
 	l, r := b.sl[nth>>5], b.sl[nth>>5+1]

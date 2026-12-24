@@ -4,7 +4,7 @@
 
 Ideal for large, mostly-static dictionaries: reversed domain lists, routing prefixes, protocol keywords, and content filters. There are no mutations after construction; read-only traversal is concurrency-safe without locking.
 
-On `amd64`, lookups dispatch at init across three assembly tiers (Hybrid AVX2+BMI2, SSE2+BMI2, and baseline SSE2+Broadword with automatic AMD Zen 1/2 & Hygon slow-`PDEP` fallback), formally verified with Z3 SMT and Lean 4 (see [`verification/`](verification/README.md)). Other architectures (`arm64`, etc.) use a portable branchless broadword scalar backend.
+On `amd64`, lookups dispatch at init across three assembly tiers (Hybrid AVX2+BMI2, SSE2+BMI2, and baseline SSE2+Broadword with automatic AMD Zen 1/2 & Hygon slow-`PDEP` fallback); on `arm64`, lookups use a baseline ARMv8.0-A NEON + zero-ranks packed `sel16` assembly backend with no runtime feature dispatch required. Both assembly backends are formally verified with Z3 SMT and Lean 4 (see [`verification/`](verification/README.md)). Other architectures use a portable branchless broadword scalar backend.
 
 ## Install
 
@@ -89,4 +89,12 @@ Serialized `sutrie` (`gob`) size: **0.83 MiB** (**8.7 B/key**), `Marshal` **0.54
 
 *\* `dartsclone` `CommonPrefixSearchCallback` allocates 24 B (2 allocs/op); † `derekparker/trie` allocates 18–25 B/op.*
 
-**Positioning**: `sutrie` uses **3.3x less RAM than a Double-Array Trie** (with **253x faster, 1,645x lighter builds**), **5.8x less RAM than `map[string]struct{}`**, and **12–190x less RAM than pointer-based radix/ART/map tries** while outperforming all pointer-based tries on exact hits, longest-prefix search, and parallel reads. Choose `map` if you only need exact membership and have RAM to spare, or `dartsclone` if build time is offline/unconstrained and 3.3x more RAM is acceptable for maximum static lookup speed.
+### ARM64 (`sutrie` on macOS `darwin/arm64`, Apple M3 Pro, Go 1.27.5, medians of 5 runs)
+
+| Retained Heap | Heap Objects | Build (Sorted / Unsorted) | Exact Hit | Exact Miss | Exact Mixed | Longest Prefix | Parallel Mixed (11T) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **1.07 MiB** (11.3 B/key) | **6** | **3.53 ms** / **15.4 ms** (6 allocs) | **342 ns** | **175 ns** | **245 ns** | **216 ns** | **29.0 ns** |
+
+Serialized `sutrie` (`gob`) size: **0.89 MiB** (**9.3 B/key**), `Marshal` **0.29 ms**, `Unmarshal` **0.46 ms**.
+
+**Positioning**: `sutrie` uses **3.3x less RAM than a Double-Array Trie** (with **253x faster, 1,645x lighter builds**), **5.8x less RAM than `map[string]struct{}`**, and **12–190x less RAM than pointer-based radix/ART/map tries** while outperforming all pointer-based tries on `amd64` exact hits, longest-prefix search, and parallel reads. Choose `map` if you only need exact membership and have RAM to spare, or `dartsclone` if build time is offline/unconstrained and 3.3x more RAM is acceptable for maximum static lookup speed.
