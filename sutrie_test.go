@@ -2,6 +2,7 @@ package sutrie
 
 import (
 	"bytes"
+	"encoding/gob"
 	"fmt"
 	"math/rand"
 	"reflect"
@@ -262,6 +263,91 @@ func TestUnmarshalRejectsInvalidData(t *testing.T) {
 	}
 }
 
+func TestUnmarshalRejectsCorruptedLOUDS(t *testing.T) {
+	encode := func(w wrapSuccinctTrie) *bytes.Buffer {
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(w); err != nil {
+			t.Fatalf("gob encode failed: %v", err)
+		}
+		return &buf
+	}
+
+	cases := []struct {
+		name string
+		w    wrapSuccinctTrie
+	}{
+		{
+			name: "insufficient_set_bits",
+			// M=4 nodes requires >= 5 set bits; only 2 set bits would cause OOB next_word scan.
+			w: wrapSuccinctTrie{Nodes: "\x00abc", BitmapBits: []uint64{0b10010}, Size: 3},
+		},
+		{
+			name: "root_bit_at_zero",
+			// Bit 0 is set -> select1(1) == 0 < 1.
+			w: wrapSuccinctTrie{Nodes: "\x00a", BitmapBits: []uint64{0b111}, Size: 1},
+		},
+		{
+			name: "child_range_exceeds_nodes",
+			// M=2 nodes -> select1(3) must be <= 4; here bit 10 is set -> afterLastChild > len(nodes).
+			w: wrapSuccinctTrie{Nodes: "\x00a", BitmapBits: []uint64{(1 << 10) | 0b110}, Size: 1},
+		},
+		{
+			name: "negative_size",
+			w:    wrapSuccinctTrie{Nodes: "\x00", BitmapBits: []uint64{0b110}, Size: -1},
+		},
+		{
+			name: "empty_nodes_with_bitmap",
+			w:    wrapSuccinctTrie{Nodes: "", BitmapBits: []uint64{0b10010}, Size: 0},
+		},
+		{
+			name: "empty_nodes_with_single_bit",
+			w:    wrapSuccinctTrie{Nodes: "", BitmapBits: []uint64{0b10}, Size: 0},
+		},
+		{
+			name: "empty_nodes_with_nonzero_size",
+			w:    wrapSuccinctTrie{Nodes: "", BitmapBits: nil, Size: 1},
+		},
+		{
+			name: "empty_nodes_with_leaves",
+			w:    wrapSuccinctTrie{Nodes: "", BitmapBits: nil, LeavesBits: []uint64{1}, Size: 0},
+		},
+		{
+			name: "bitmap_exceeds_node_capacity",
+			w:    wrapSuccinctTrie{Nodes: "\x00a", BitmapBits: []uint64{0b1110, 1}, Size: 1},
+		},
+		{
+			name: "leaves_exceeds_node_capacity",
+			w:    wrapSuccinctTrie{Nodes: "\x00a", BitmapBits: []uint64{0b1110}, LeavesBits: []uint64{0, 1}, Size: 1},
+		},
+	}
+
+	// Ensure a previously valid trie is not corrupted when Unmarshal fails.
+	valid := BuildSuccinctTrie([]string{"hat", "cat"})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := valid.Unmarshal(encode(tc.w)); err == nil {
+				t.Fatalf("Unmarshal accepted malformed LOUDS trie (%s)", tc.name)
+			}
+			if !valid.Root().Search("hat").Leaf() || valid.Size() != 2 {
+				t.Fatal("failed Unmarshal mutated receiver")
+			}
+		})
+	}
+
+	// Zero-value SuccinctTrie{} must still round-trip cleanly through Marshal/Unmarshal.
+	var zero, restoredZero SuccinctTrie
+	var zeroBuf bytes.Buffer
+	if err := zero.Marshal(&zeroBuf); err != nil {
+		t.Fatalf("Marshal(zero) failed: %v", err)
+	}
+	if err := restoredZero.Unmarshal(&zeroBuf); err != nil {
+		t.Fatalf("Unmarshal(zero) failed: %v", err)
+	}
+	if restoredZero.Root().Search("a").Exists() || restoredZero.Root().Children() != "" {
+		t.Fatal("restored zero trie behaved unexpectedly")
+	}
+}
+
 func FuzzBuildAndSearch(f *testing.F) {
 	for _, seed := range []string{"a\x00ab\x00", "www.example.com\x00example.com", ""} {
 		f.Add(seed)
@@ -304,5 +390,89 @@ func TestSortedBuilderMatchesSortingBuilder(t *testing.T) {
 	want := BuildSuccinctTrie(append([]string(nil), unsorted...))
 	if !reflect.DeepEqual(got, want) {
 		t.Fatal("sorted and sorting builders produced different tries")
+	}
+}
+
+func TestBitsetDenseWords(t *testing.T) {
+	var bs bitset
+	for i := 0; i < 200; i++ {
+		bs.setBit(i, true)
+	}
+	bs.init()
+	for i := int32(0); i < 200; i++ {
+		if got := bs.selects(i + 1); got != i {
+			t.Fatalf("selects(%d) = %d, want %d", i+1, got, i)
+		}
+		if i+1 < 200 {
+			p1, p2 := bs.selectPair(i + 1)
+			if p1 != i || p2 != i+1 {
+				t.Fatalf("selectPair(%d) = (%d, %d), want (%d, %d)", i+1, p1, p2, i, i+1)
+			}
+		}
+	}
+	if got := bs.selects(201); got != -1 {
+		t.Fatalf("selects(201) = %d, want -1", got)
+	}
+}
+
+func TestLongKeysAndZeroNodeSafety(t *testing.T) {
+	long1 := strings.Repeat("abcdef0123", 40) // 400 bytes (> 256 stack buffer)
+	long2 := long1[:300] + "Z"
+	trie := BuildSuccinctTrie([]string{long1, long2, long1[:260]})
+	root := trie.Root()
+
+	if !root.Search(long1).Leaf() || !root.Search(long2).Leaf() || !root.Search(long1[:260]).Leaf() {
+		t.Fatal("long key search failed")
+	}
+	if got := root.SearchPrefix(long1 + "extra"); got != len(long1) {
+		t.Fatalf("SearchPrefix(long1+extra) = %d, want %d", got, len(long1))
+	}
+	if got := root.SearchPrefix(long2[:300]); got != 260 {
+		t.Fatalf("SearchPrefix(long2[:300]) = %d, want 260", got)
+	}
+
+	// Zero-value Node and zero-value SuccinctTrie must not panic.
+	var zeroNode Node
+	if zeroNode.Search("abc").Exists() || zeroNode.SearchPrefix("abc") != 0 || zeroNode.Next('a').Exists() {
+		t.Fatal("zero Node returned unexpected match")
+	}
+	var zeroTrie SuccinctTrie
+	zr := zeroTrie.Root()
+	if zr.Search("abc").Exists() || zr.SearchPrefix("abc") != 0 || zr.Next('a').Exists() {
+		t.Fatal("zero SuccinctTrie returned unexpected match")
+	}
+}
+
+func TestMarshalUnmarshalLargeWithRootTable(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	keys := make([]string, 0, 1000)
+	for i := 0; i < 1000; i++ {
+		keys = append(keys, randomString(rng, 4+rng.Intn(16)))
+	}
+	orig := BuildSuccinctTrie(append([]string(nil), keys...))
+	if orig.rootTbl == nil || !orig.padded {
+		t.Fatal("expected large trie to populate rootTbl and padded nodes")
+	}
+
+	var buf bytes.Buffer
+	if err := orig.Marshal(&buf); err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+	var restored SuccinctTrie
+	if err := restored.Unmarshal(&buf); err != nil {
+		t.Fatalf("Unmarshal failed: %v", err)
+	}
+	if restored.rootTbl == nil || !restored.padded {
+		t.Fatal("expected restored trie to rebuild rootTbl and padded nodes")
+	}
+	rOrig := orig.Root()
+	rRest := restored.Root()
+	for _, k := range keys {
+		if rRest.Search(k).Leaf() != rOrig.Search(k).Leaf() {
+			t.Fatalf("restored Search(%q) mismatch", k)
+		}
+		if rRest.SearchPrefix(k+".tail") != rOrig.SearchPrefix(k+".tail") {
+			t.Fatalf("restored SearchPrefix(%q) mismatch", k)
+		}
 	}
 }
