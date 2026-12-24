@@ -2,6 +2,7 @@ package sutrie
 
 import (
 	"bytes"
+	"encoding/gob"
 	"fmt"
 	"math/rand"
 	"reflect"
@@ -259,6 +260,54 @@ func TestUnmarshalRejectsInvalidData(t *testing.T) {
 	var trie SuccinctTrie
 	if err := trie.Unmarshal(strings.NewReader("not a gob")); err == nil {
 		t.Fatal("Unmarshal accepted invalid data")
+	}
+}
+
+func TestUnmarshalRejectsCorruptedLOUDS(t *testing.T) {
+	encode := func(w wrapSuccinctTrie) *bytes.Buffer {
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(w); err != nil {
+			t.Fatalf("gob encode failed: %v", err)
+		}
+		return &buf
+	}
+
+	cases := []struct {
+		name string
+		w    wrapSuccinctTrie
+	}{
+		{
+			name: "insufficient_set_bits",
+			// M=4 nodes requires >= 5 set bits; only 2 set bits would cause OOB next_word scan.
+			w: wrapSuccinctTrie{Nodes: "\x00abc", BitmapBits: []uint64{0b10010}, Size: 3},
+		},
+		{
+			name: "root_bit_at_zero",
+			// Bit 0 is set -> select1(1) == 0 < 1.
+			w: wrapSuccinctTrie{Nodes: "\x00a", BitmapBits: []uint64{0b111}, Size: 1},
+		},
+		{
+			name: "child_range_exceeds_nodes",
+			// M=2 nodes -> select1(3) must be <= 4; here bit 10 is set -> afterLastChild > len(nodes).
+			w: wrapSuccinctTrie{Nodes: "\x00a", BitmapBits: []uint64{(1 << 10) | 0b110}, Size: 1},
+		},
+		{
+			name: "negative_size",
+			w:    wrapSuccinctTrie{Nodes: "\x00", BitmapBits: []uint64{0b110}, Size: -1},
+		},
+	}
+
+	// Ensure a previously valid trie is not corrupted when Unmarshal fails.
+	valid := BuildSuccinctTrie([]string{"hat", "cat"})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := valid.Unmarshal(encode(tc.w)); err == nil {
+				t.Fatalf("Unmarshal accepted malformed LOUDS trie (%s)", tc.name)
+			}
+			if !valid.Root().Search("hat").Leaf() || valid.Size() != 2 {
+				t.Fatal("failed Unmarshal mutated receiver")
+			}
+		})
 	}
 }
 

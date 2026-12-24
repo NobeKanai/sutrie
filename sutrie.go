@@ -3,7 +3,9 @@ package sutrie
 import (
 	"encoding/binary"
 	"encoding/gob"
+	"errors"
 	"io"
+	"math"
 	"math/bits"
 	"slices"
 	"unsafe"
@@ -573,26 +575,41 @@ func (v *SuccinctTrie) Unmarshal(reader io.Reader) error {
 		return err
 	}
 
-	v.bitmap.bits = w.BitmapBits
-	v.leaves.bits = w.LeavesBits
-	v.bitmap.ranks = nil
-	v.bitmap.sl = nil
-	v.leaves.ranks = nil
-	v.leaves.sl = nil
-	v.size = w.Size
-	v.rootTbl = nil
-
-	if len(w.Nodes) > 0 {
-		buf := make([]byte, len(w.Nodes)+nodesPaddingBytes)
-		copy(buf, w.Nodes)
-		v.nodes = unsafe.String(&buf[0], len(w.Nodes))
-		v.padded = true
-	} else {
-		v.nodes = ""
-		v.padded = false
+	if w.Size < 0 || len(w.Nodes) > math.MaxInt32/2 {
+		return errors.New("sutrie: invalid serialized trie size")
 	}
 
-	v.initTransient()
+	// Build into a temporary value so v is left unmodified if validation fails.
+	var tmp SuccinctTrie
+	tmp.bitmap.bits = w.BitmapBits
+	tmp.leaves.bits = w.LeavesBits
+	tmp.size = w.Size
+	tmp.bitmap.init()
+
+	// Enforce the O(1) LOUDS Memory-Safety Certificate (formally proved in
+	// verification/SutrieProofs.lean: louds_memory_safety_certificate):
+	// For M = len(Nodes) >= 1, requiring mr >= M+1, select1(1) >= 1, and
+	// select1(M+1) <= 2*M guarantees that EVERY node u in [0, M) has valid
+	// consecutive 1-bits select1(u+1), select1(u+2) within bitmap.bits and
+	// child range 1 <= firstChild(u) <= afterLastChild(u) <= M.
+	if m := int32(len(w.Nodes)); m > 0 {
+		if tmp.bitmap.mr < m+1 {
+			return errors.New("sutrie: malformed serialized bitmap (insufficient set bits)")
+		}
+		if tmp.bitmap.selects(1) < 1 {
+			return errors.New("sutrie: malformed serialized bitmap (invalid root bit)")
+		}
+		if pLast := tmp.bitmap.selects(m + 1); pLast < 0 || pLast > 2*m {
+			return errors.New("sutrie: malformed serialized bitmap (child range out of bounds)")
+		}
+		buf := make([]byte, len(w.Nodes)+nodesPaddingBytes)
+		copy(buf, w.Nodes)
+		tmp.nodes = unsafe.String(&buf[0], len(w.Nodes))
+		tmp.padded = true
+	}
+
+	tmp.initTransient()
+	*v = tmp
 	return nil
 }
 
