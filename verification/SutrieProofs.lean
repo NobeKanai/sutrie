@@ -2,32 +2,41 @@
   Machine-Checked Lean 4 Mathematical Proofs for sutrie (Zero `sorry`, Zero External Dependencies)
 
   This file proves the unbounded mathematical and structural theorems that compose
-  with the Z3 SMT instruction-level proofs (verification/verify_asm.py) to establish
-  end-to-end correctness and memory safety of sutrie's x86-64 assembly kernels:
+  with the Z3 SMT instruction-level proofs (verification/verify_asm.py for amd64
+  and verification/verify_arm64_asm.py for arm64) to establish end-to-end
+  correctness and memory safety of sutrie's assembly kernels:
 
     1. `louds_memory_safety_certificate`:
          O(1) Unmarshal certificate (mr >= M+1, select1(1) >= 1, select1(M+1) <= 2M)
          guarantees every node u < M has in-bounds selectPair and child range [1..M].
-    2. `sl32_bucket_containment`:
+    2. `sl32_bucket_containment` (amd64):
          For any valid bitset, the target word w* of select1(nth) always lies within
          [sl32(nth / 32), sl32(nth / 32 + 1)], guaranteeing scan_8 + scan_1 terminates
          in bounds at the unique word with ranks[w*] < nth <= ranks[w* + 1].
-    3. `tzcnt64_pdep64_eq_select1`:
+    3. `tzcnt64_pdep64_eq_select1` (amd64):
          Derives single-bit `PDEP` from the general Intel SDM bit-deposit semantics
          `pdepBit src mask` and proves `TZCNT(PDEP(1 << r, w)) = select1(w, r)` for
          all 64-bit words and `r < popcnt64(w)`.
-    4. `broadword_composition_eq_select1`:
-         Composes Z3's Stage 1 (SWAR byte popcount), Stage 2 (prefix sums S_0..S_7),
-         and Stage 3 (byte selection + 8-bit precomp) into exact select1(w, r) for
-         all 64-bit words. Closes the Tier-C Broadword cut-rule proof.
+    4. `broadword_composition_eq_select1` (amd64 Tier-C & arm64):
+         Composes Z3's Stage 1 (SWAR / NEON VCNT byte popcount), Stage 2 (prefix
+         sums S_0..S_7), and Stage 3 (byte selection + 8-bit precomp) into exact
+         select1(w, r) for all 64-bit words.
     5. `root_fast_dispatch_uniqueness`:
          When rootDegree >= 1, firstChild == 1 uniquely identifies root (u = 0).
     6. `fused_search_induction` & `fused_prefix_induction`:
          Lifts Z3's single-step assembly equivalence to arbitrary unbounded query lengths.
-    7. `rank_scan_loop_correct` & `next_word_skip_loop_correct`:
+    7. `rank_scan_loop_correct` & `next_word_skip_loop_correct` (amd64):
          Unbounded inductive proofs that the `scan_8` + `scan_1` rank-search loop
          (for any bucket span) and `next_word` zero-word skipping loop (for any run
          of consecutive zero words) terminate in bounds with exact results.
+    8. `sel16_entry_invariant`, `sel16_advance_loop_correct`, &
+       `sel16_unaligned_next_word_correct` (arm64):
+         Unbounded inductive proofs for ARM64's zero-ranks packed `sel16` index
+         (`(byteOff << 3) | remBias`): proves packing bounds (`remBias < 8`,
+         initial `rem <= 22`), unbounded `advance` loop termination with strict
+         in-bounds unaligned 8-byte loads against the `+1` zeroed trailing word
+         and exact global `select1(w, nth - 1)`, and unbounded unaligned
+         `next_word` zero-window skipping returning exact global `select1(w, nth)`.
 
   Check with:
       lean verification/SutrieProofs.lean
@@ -524,5 +533,279 @@ theorem next_word_skip_loop_correct (isNonZero : Nat → Bool) :
       · exact h4 j (by omega) hj2
     · simp [hi]
       intro j hj1 hj2; omega
+
+-- ============================================================================
+-- Theorem 8: Unbounded ARM64 Packed `sel16`, `advance`, & Unaligned `next_word`
+-- ============================================================================
+
+/-- Unaligned 64-bit little-endian window starting at byte offset `byteOff`. -/
+def window64 (w : Nat → Bool) (byteOff : Nat) : Nat → Bool :=
+  fun i => w (8 * byteOff + i)
+
+theorem popcntBelow_window64 (w : Nat → Bool) (byteOff m : Nat) :
+    popcntBelow w (8 * byteOff + m) =
+      popcntBelow w (8 * byteOff) + popcntBelow (window64 w byteOff) m :=
+  popcntBelow_shift w (8 * byteOff) m
+
+theorem popcntBelow_mono (w : Nat → Bool) {a b : Nat} (hab : a ≤ b) :
+    popcntBelow w a ≤ popcntBelow w b := by
+  have h := popcntBelow_shift w a (b - a)
+  have heq : a + (b - a) = b := by omega
+  rw [heq] at h
+  omega
+
+theorem popcntBelow_le_len (w : Nat → Bool) :
+    ∀ m, popcntBelow w m ≤ m := by
+  intro m
+  induction m with
+  | zero => simp [popcntBelow]
+  | succ m ih =>
+    simp only [popcntBelow]
+    cases w m <;> simp <;> omega
+
+theorem popcntBelow_const_above (w : Nat → Bool) {N : Nat}
+    (hPad : ∀ i, N ≤ i → w i = false) :
+    ∀ d, popcntBelow w (N + d) = popcntBelow w N := by
+  intro d
+  induction d with
+  | zero => simp
+  | succ d ih =>
+    have heq : N + (d + 1) = (N + d) + 1 := by omega
+    rw [heq, popcntBelow, hPad (N + d) (by omega)]
+    simp [ih]
+
+/--
+  If `w` is zero-padded beyond `64 * numWords` (modeling `len(b.bits) = numWords`
+  with the zeroed `+1` trailing `uint64` sentinel word in spare capacity), and
+  `popcntBelow w (8 * byteOff) < popcntBelow w (64 * numWords)`, then `byteOff`
+  satisfies `byteOff < 8 * numWords`, so the unaligned 8-byte load spanning
+  `[byteOff, byteOff + 7]` stays strictly within `[0, 8 * (numWords + 1))`.
+-/
+theorem unaligned_load_in_bounds (w : Nat → Bool) {numWords byteOff : Nat}
+    (hPad : ∀ i, 64 * numWords ≤ i → w i = false)
+    (hLt : popcntBelow w (8 * byteOff) < popcntBelow w (64 * numWords)) :
+    byteOff < 8 * numWords ∧ byteOff + 7 < 8 * (numWords + 1) := by
+  have hBitLt : 8 * byteOff < 64 * numWords := by
+    by_cases h : 8 * byteOff < 64 * numWords
+    · exact h
+    · have hge : 64 * numWords ≤ 8 * byteOff := by omega
+      have hconst := popcntBelow_const_above w hPad (8 * byteOff - 64 * numWords)
+      have heq : 64 * numWords + (8 * byteOff - 64 * numWords) = 8 * byteOff := by omega
+      rw [heq] at hconst
+      omega
+  omega
+
+/--
+  Theorem 8a — Packed `sel16` Entry Construction & Initial Query Invariant:
+  When the `(16 * t + 1)`-th set bit of `w` sits at global bit index `absBit`
+  (`w absBit = true` and `popcntBelow w absBit = 16 * t`), setting
+    `byteOff = absBit / 8`
+    `remBias = 16 * t - popcntBelow w (8 * byteOff)`
+  satisfies:
+    1. `popcntBelow w (8 * byteOff) <= 16 * t` (exact non-negative `remBias`),
+    2. `remBias < popcntBelow (window64 w byteOff) 8` and `remBias < 8`
+       (fits in the 3-bit low field of `(byteOff << 3) | remBias`),
+    3. For any `nth` in bucket `t` (`(nth - 1) / 16 = t`), the initial query
+       remainder `rem0 = (nth - 1) % 16 + remBias` satisfies `rem0 <= 22`
+       and `popcntBelow w (8 * byteOff) + rem0 = nth - 1`.
+-/
+theorem sel16_entry_invariant (w : Nat → Bool) {t absBit nth : Nat}
+    (hSet : w absBit = true)
+    (hRank : popcntBelow w absBit = 16 * t)
+    (hBkt : (nth - 1) / 16 = t) :
+    let byteOff := absBit / 8
+    let remBias := 16 * t - popcntBelow w (8 * byteOff)
+    let rem0 := (nth - 1) % 16 + remBias
+    popcntBelow w (8 * byteOff) ≤ 16 * t ∧
+    remBias < popcntBelow (window64 w byteOff) 8 ∧
+    remBias < 8 ∧
+    rem0 ≤ 22 ∧
+    popcntBelow w (8 * byteOff) + rem0 = nth - 1 := by
+  dsimp only
+  have hBaseLe : 8 * (absBit / 8) ≤ absBit := by omega
+  have hLo : popcntBelow w (8 * (absBit / 8)) ≤ 16 * t := by
+    rw [← hRank]
+    exact popcntBelow_mono w hBaseLe
+  have hSubBitLt : absBit - 8 * (absBit / 8) < 8 := by omega
+  have hNextLe : absBit + 1 ≤ 8 * (absBit / 8) + 8 := by omega
+  have hPopNext : popcntBelow w (absBit + 1) = 16 * t + 1 := by
+    rw [popcntBelow, hRank, hSet]
+    simp
+  have hByteEnd := popcntBelow_mono w hNextLe
+  have hByteShift := popcntBelow_window64 w (absBit / 8) 8
+  have hByteLe8 := popcntBelow_le_len (window64 w (absBit / 8)) 8
+  have hRemLtByte : 16 * t - popcntBelow w (8 * (absBit / 8)) < popcntBelow (window64 w (absBit / 8)) 8 := by
+    omega
+  have hRemLt8 : 16 * t - popcntBelow w (8 * (absBit / 8)) < 8 := by omega
+  have hMod : (nth - 1) % 16 < 16 := by omega
+  have hDivMod : 16 * t + (nth - 1) % 16 = nth - 1 := by omega
+  exact ⟨hLo, hRemLtByte, hRemLt8, by omega, by omega⟩
+
+/--
+  Models the exact `advance` loop in `search_arm64.s` (`sp16_loop` / `sf_sel_loop` / `sp_sel_loop`):
+    while rem >= popcnt(window64(byteOff)) { rem -= popcnt(window64(byteOff)); byteOff += 8 }
+-/
+def advanceWindow (w : Nat → Bool) : Nat → Nat → Nat → Nat × Nat
+  | byteOff, rem, 0 => (byteOff, rem)
+  | byteOff, rem, fuel + 1 =>
+      let pc := popcntBelow (window64 w byteOff) 64
+      if pc ≤ rem then
+        advanceWindow w (byteOff + 8) (rem - pc) fuel
+      else
+        (byteOff, rem)
+
+/--
+  Theorem 8b — Unbounded `sel16` `advance` Loop Correctness & Memory Safety:
+  For ANY unbounded bitvector `w` of `numWords` words (zero-padded beyond `64 * numWords`),
+  ANY `1 <= nth <= popcntBelow w (64 * numWords)`, ANY starting `(byteOff, rem)` with
+  `popcntBelow w (8 * byteOff) + rem = nth - 1`, and ANY fuel with
+  `8 * numWords <= byteOff + 8 * fuel`:
+    1. Every unaligned 8-byte load during and at the end of `advanceWindow` satisfies
+       `b* < 8 * numWords` (so `[b*, b* + 7]` stays strictly in `[0, 8 * (numWords + 1))`),
+    2. `advanceWindow` terminates with `rem* < popcntBelow (window64 w b*) 64`,
+    3. `popcntBelow w (8 * b*) + rem* = nth - 1`,
+    4. Combining with 64-bit intra-window selection (`broadword_composition_eq_select1`),
+       `p1 := 8 * b* + select1From (window64 w b*) rem* 0 64` is the exact global
+       `select1(w, nth - 1)` (`p1 < 64 * numWords`, `w p1 = true`, `popcntBelow w p1 = nth - 1`).
+-/
+theorem sel16_advance_loop_correct (w : Nat → Bool) {numWords nth : Nat}
+    (hPad : ∀ i, 64 * numWords ≤ i → w i = false)
+    (hNthPos : 1 ≤ nth)
+    (hNthHi : nth ≤ popcntBelow w (64 * numWords)) :
+    ∀ fuel byteOff rem,
+      popcntBelow w (8 * byteOff) + rem = nth - 1 →
+      8 * numWords ≤ byteOff + 8 * fuel →
+      let res := advanceWindow w byteOff rem fuel
+      let b := res.1
+      let r := res.2
+      b < 8 * numWords ∧
+      b + 7 < 8 * (numWords + 1) ∧
+      r < popcntBelow (window64 w b) 64 ∧
+      popcntBelow w (8 * b) + r = nth - 1 ∧
+      let p1 := 8 * b + select1From (window64 w b) r 0 64
+      p1 < 64 * numWords ∧ w p1 = true ∧ popcntBelow w p1 = nth - 1 := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro byteOff rem hInv hFuel
+    have hLt : popcntBelow w (8 * byteOff) < popcntBelow w (64 * numWords) := by omega
+    have ⟨hBnd, _⟩ := unaligned_load_in_bounds w hPad hLt
+    omega
+  | succ fuel ih =>
+    intro byteOff rem hInv hFuel
+    have hLt : popcntBelow w (8 * byteOff) < popcntBelow w (64 * numWords) := by omega
+    have ⟨hBnd, hPadBnd⟩ := unaligned_load_in_bounds w hPad hLt
+    simp only [advanceWindow]
+    split
+    · rename_i hAdv
+      have hShift := popcntBelow_window64 w byteOff 64
+      have hNextEq : 8 * (byteOff + 8) = 8 * byteOff + 64 := by omega
+      have hNextInv : popcntBelow w (8 * (byteOff + 8)) + (rem - popcntBelow (window64 w byteOff) 64) = nth - 1 := by
+        rw [hNextEq, hShift]
+        omega
+      exact ih (byteOff + 8) (rem - popcntBelow (window64 w byteOff) 64) hNextInv (by omega)
+    · rename_i hAdv
+      have hRemLt : rem < popcntBelow (window64 w byteOff) 64 := by omega
+      have hSel := select1From_spec (window64 w byteOff) rem 64 0 (by simp [popcntBelow]) (by simpa using hRemLt)
+      dsimp only at hSel ⊢
+      have hShiftP1 := popcntBelow_window64 w byteOff (select1From (window64 w byteOff) rem 0 64)
+      have hP1Rank : popcntBelow w (8 * byteOff + select1From (window64 w byteOff) rem 0 64) = nth - 1 := by
+        omega
+      have hP1Lt : 8 * byteOff + select1From (window64 w byteOff) rem 0 64 < 64 * numWords := by
+        by_cases h : 8 * byteOff + select1From (window64 w byteOff) rem 0 64 < 64 * numWords
+        · exact h
+        · have hZero := hPad (8 * byteOff + select1From (window64 w byteOff) rem 0 64) (by omega)
+          have hTrue : w (8 * byteOff + select1From (window64 w byteOff) rem 0 64) = true := hSel.2.2.1
+          rw [hZero] at hTrue
+          cases hTrue
+      exact ⟨hBnd, hPadBnd, hRemLt, hInv, hP1Lt, hSel.2.2.1, hP1Rank⟩
+
+/--
+  Helper: `tzcntFrom f k len` equals `select1From f 0 k len` whenever `f` has no
+  set bits below `k` (i.e. `popcntBelow f k = 0`), establishing that `TZCNT` of the
+  first non-zero window finds its 0-th set bit.
+-/
+theorem tzcntFrom_eq_select1From_zero (f : Nat → Bool) :
+    ∀ len k, popcntBelow f k = 0 → tzcntFrom f k len = select1From f 0 k len := by
+  intro len
+  induction len with
+  | zero => intro k _; rfl
+  | succ len ih =>
+    intro k hk0
+    simp only [tzcntFrom, select1From]
+    cases hfk : f k
+    · simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+      have hk1 : popcntBelow f (k + 1) = 0 := by simp [popcntBelow, hfk, hk0]
+      exact ih (k + 1) hk1
+    · simp [hk0]
+
+/--
+  Models ARM64's byte-offset `next_word` zero-window skipping loop (`ADD $8, R3; MOVD; CBZ`):
+    while window64(byteOff) == 0 { byteOff += 8 }
+-/
+def skipZeroUnalignedWindows (w : Nat → Bool) : Nat → Nat → Nat
+  | byteOff, 0 => byteOff
+  | byteOff, fuel + 1 =>
+      if 0 < popcntBelow (window64 w byteOff) 64 then byteOff
+      else skipZeroUnalignedWindows w (byteOff + 8) fuel
+
+/--
+  Theorem 8c — Unbounded ARM64 Unaligned `next_word` Loop Correctness & Memory Safety:
+  When `p1` was the last set bit in window `b*` (`popcntBelow w (8 * (b* + 8)) = nth`)
+  and `nth < popcntBelow w (64 * numWords)` (guaranteed by Theorem 1: `u + 2 <= mr`),
+  skipping consecutive zero 8-byte unaligned windows starting at `b* + 8` terminates
+  strictly in bounds (`b2 < 8 * numWords`, so `[b2, b2 + 7] ⊂ [0, 8 * (numWords + 1))`)
+  and `p2 := 8 * b2 + tzcntFrom (window64 w b2) 0 64` equals the exact global `select1(w, nth)`.
+-/
+theorem sel16_unaligned_next_word_correct (w : Nat → Bool) {numWords nth : Nat}
+    (hPad : ∀ i, 64 * numWords ≤ i → w i = false)
+    (hNthLt : nth < popcntBelow w (64 * numWords)) :
+    ∀ fuel byteOff,
+      popcntBelow w (8 * byteOff) = nth →
+      8 * numWords ≤ byteOff + 8 * fuel →
+      let b2 := skipZeroUnalignedWindows w byteOff fuel
+      b2 < 8 * numWords ∧
+      b2 + 7 < 8 * (numWords + 1) ∧
+      0 < popcntBelow (window64 w b2) 64 ∧
+      popcntBelow w (8 * b2) = nth ∧
+      let p2 := 8 * b2 + tzcntFrom (window64 w b2) 0 64
+      p2 < 64 * numWords ∧ w p2 = true ∧ popcntBelow w p2 = nth := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro byteOff hRank hFuel
+    have hLt : popcntBelow w (8 * byteOff) < popcntBelow w (64 * numWords) := by omega
+    have ⟨hBnd, _⟩ := unaligned_load_in_bounds w hPad hLt
+    omega
+  | succ fuel ih =>
+    intro byteOff hRank hFuel
+    have hLt : popcntBelow w (8 * byteOff) < popcntBelow w (64 * numWords) := by omega
+    have ⟨hBnd, hPadBnd⟩ := unaligned_load_in_bounds w hPad hLt
+    simp only [skipZeroUnalignedWindows]
+    split
+    · rename_i hNz
+      have hTzEq := tzcntFrom_eq_select1From_zero (window64 w byteOff) 64 0 (by simp [popcntBelow])
+      have hSel := select1From_spec (window64 w byteOff) 0 64 0 (by simp [popcntBelow]) (by simpa using hNz)
+      dsimp only at hSel ⊢
+      rw [hTzEq]
+      have hShiftP2 := popcntBelow_window64 w byteOff (select1From (window64 w byteOff) 0 0 64)
+      have hP2Rank : popcntBelow w (8 * byteOff + select1From (window64 w byteOff) 0 0 64) = nth := by
+        omega
+      have hP2Lt : 8 * byteOff + select1From (window64 w byteOff) 0 0 64 < 64 * numWords := by
+        by_cases h : 8 * byteOff + select1From (window64 w byteOff) 0 0 64 < 64 * numWords
+        · exact h
+        · have hZero := hPad (8 * byteOff + select1From (window64 w byteOff) 0 0 64) (by omega)
+          have hTrue : w (8 * byteOff + select1From (window64 w byteOff) 0 0 64) = true := hSel.2.2.1
+          rw [hZero] at hTrue
+          cases hTrue
+      exact ⟨hBnd, hPadBnd, hNz, hRank, hP2Lt, hSel.2.2.1, hP2Rank⟩
+    · rename_i hNz
+      have hZeroPc : popcntBelow (window64 w byteOff) 64 = 0 := by omega
+      have hShift := popcntBelow_window64 w byteOff 64
+      have hNextEq : 8 * (byteOff + 8) = 8 * byteOff + 64 := by omega
+      have hNextRank : popcntBelow w (8 * (byteOff + 8)) = nth := by
+        rw [hNextEq, hShift]
+        omega
+      exact ih (byteOff + 8) hNextRank (by omega)
 
 end SutrieProofs

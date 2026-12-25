@@ -1,10 +1,8 @@
-//go:build !amd64
+//go:build !amd64 && !arm64
 
 package sutrie
 
-// Architecture hooks for non-amd64 targets (scalar fallbacks).
-// Additional architecture backends (e.g. arm64 NEON) can implement these four
-// functions in search_<arch>.go and exclude themselves from this build tag.
+// Architecture hooks for targets without a dedicated assembly backend.
 
 func indexByteArch(nodes string, l, r int32, b byte) int32 {
 	return indexByteScalar(nodes, l, r, b)
